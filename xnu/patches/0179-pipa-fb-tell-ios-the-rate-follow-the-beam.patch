@@ -1,0 +1,256 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -130,6 +130,9 @@
+     vm_offset_t va[3]);
+ extern "C" bool sweet_flip(uint64_t phys, uint32_t stride);
+ extern "C" bool sweet_flip_latched(void);
++/* (xnu 0179) the panel's beam and its real rate */
++extern "C" bool sweet_beam_init(uint32_t *lines, uint32_t *first, uint32_t *mhz);
++extern "C" uint32_t sweet_beam_line(void);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -167,6 +170,13 @@
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
++/*
++ * (xnu 0179) the lines before the frame's end the vsync tick is set to, and the first ones the copy may begin at: the beam
++ * is in the last sixth of the picture or in the gap after it. Later than line SWEET_FB_BEAM_LATE of the next frame it waits.
++ */
++#define SWEET_FB_BEAM_TICK              480
++#define SWEET_FB_BEAM_EARLY             520
++#define SWEET_FB_BEAM_LATE              150
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+ /*
+  * The iOS userland only has status bar / layout data for real iPhone
+@@ -271,6 +281,9 @@
+ 	bool          fLightWanted;   /* on again: the light faded in once a frame is drawn (0151) */
+ 	/* (xnu 0148) the vsync schedule, the present thread, and what is said every fStatsAbs */
+ 	uint64_t      fPeriodAbs, fNextVsync, fStatsAbs, fStatSince;
++	uint32_t      fBeamLines;               /* (xnu 0179) lines in a frame of the panel; 0: the ticks run on their own */
++	uint32_t      fStatBeam;                /* copies that waited for the beam */
++	uint64_t      waitForBeam(void);
+ 	bool          fPresentWanted;
+ 	uint64_t      fStatCopy, fStatCopyMost, fStatLateMost;
+ 	uint32_t      fStatSwaps, fStatShown, fStatBusy, fStatTicks, fStatSkipped;
+@@ -576,8 +589,16 @@
+ 	} else {
+ 		fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	}
+-	IOLog("SWEET FB: target %u Hz (vsync %u us, flush every %u ticks)\n",
+-	    hz ? hz : 60, vsync_us, fFlushTicks);
++	/* (xnu 0179) above 60 Hz: the ticks at the panel's own rate, in step with its beam */
++	uint32_t beamFirst = 0, mhz = 0;
++	if (hz > 60 && sweet_beam_init(&fBeamLines, &beamFirst, &mhz) && mhz > 70000 && mhz < 150000) {
++		hz = (mhz + 500) / 1000;
++		vsync_us = 1000000000u / mhz;
++	} else {
++		fBeamLines = 0;
++	}
++	IOLog("SWEET FB: target %u Hz (vsync %u us, flush every %u ticks), %s\n",
++	    hz ? hz : 60, vsync_us, fFlushTicks, fBeamLines ? "in step with the panel's beam" : "on a timer of its own");
+ 	/* (xnu 0148) the copy on a thread of its own; the ticks on their own schedule */
+ 	uint32_t stats = 10;
+ 	PE_parse_boot_argn("sweetfb_stats", &stats, sizeof(stats));
+@@ -597,6 +618,21 @@
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/*
++	 * (xnu 0179) The panel's rate for CoreAnimation: without IOMFBDisplayRefresh its AppleCLCDDisplay::heartbeat_rate()
++	 * is 1/60 s whatever vsyncs come (QuartzCore of 20H392). displayMinRefreshInterval is in 1/2^32 s.
++	 */
++	if (hz > 60) {
++		OSDictionary *refresh = OSDictionary::withCapacity(1);
++		OSNumber *interval = OSNumber::withNumber((1ULL << 32) / hz, 32);
++		if (refresh != NULL && interval != NULL) {
++			refresh->setObject("displayMinRefreshInterval", interval);
++			setProperty("IOMFBDisplayRefresh", refresh);
++			IOLog("SWEET FB: iOS is told %u Hz\n", hz);
++		}
++		OSSafeReleaseNULL(interval);
++		OSSafeReleaseNULL(refresh);
++	}
+ 	/*
+ 	 * present() puts no surface on the panel while the GPU is still drawing into it
+ 	 * (sweet_gpu_surface_ready(), 0114). Said here, the CoreAnimation bridge leaves the
+@@ -636,11 +672,28 @@
+ 		next += fb->fPeriodAbs;
+ 		skipped++;
+ 	}
++	uint64_t stamp = now;
++	if (fb->fBeamLines != 0) {
++		/* (xnu 0179) the next tick when the beam is at the tick's line again: the timer cannot drift from the panel */
++		uint32_t line = sweet_beam_line(), lines = fb->fBeamLines;
++
++		if (line < lines) {
++			uint32_t go = (2 * lines - SWEET_FB_BEAM_TICK - line) % lines;
++
++			if (go < lines / 4) {
++				go += lines;
++			}
++			next = now + fb->fPeriodAbs * go / lines;
++		}
++		if (late < fb->fPeriodAbs) {
++			stamp = now - late;     /* when it was due: even steps for the animations */
++		}
++	}
+ 	fb->fNextVsync = next;
+ 	sender->wakeAtTime(next);
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+-		(uint32_t)now, (uint32_t)(now >> 32),
++		(uint32_t)stamp, (uint32_t)(stamp >> 32),
+ 		0, 0,
+ 	};
+ 
+@@ -697,6 +750,11 @@
+ 			fb->fStatHeld = fb->fStatHeldOut = 0;
+ 			fb->fStatHeldMost = 0;
+ 		}
++		if (fb->fStatBeam != 0) {
++			/* (xnu 0179) */
++			IOLog("SWEET FB: %u copies waited for the panel's beam\n", fb->fStatBeam);
++			fb->fStatBeam = 0;
++		}
+ 		if (fb->fFlipCount != 0) {
+ 			/* (xnu 0156) */
+ 			IOLog("SWEET FB: %u page flips, %u of them frames the GPU scaled (%u frames waited for the last flip to be taken)\n",
+@@ -714,6 +772,32 @@
+  * (xnu 0148) The copy into the panel, woken by a vsync tick with a frame to show: the latest swap, taken under
+  * the lock; if the GPU is still drawing a surface of it, tried again 0.5 ms later (0153; was 2) (unless a newer frame came).
+  */
++/*
++ * (xnu 0179) Until the beam is where a copy can begin unseen: near the end of the picture (the copy, faster than the beam,
++ * does not catch it any more) or before the next one has got far. At most about a frame. The time then.
++ */
++uint64_t
++AppleCLCD::waitForBeam(void)
++{
++	bool waited = false;
++
++	for (int i = 0; i < 4; i++) {
++		uint32_t line = sweet_beam_line(), from = fBeamLines - SWEET_FB_BEAM_EARLY;
++
++		if (line >= from || line < SWEET_FB_BEAM_LATE) {
++			break;                          /* (a line beyond the frame: no counter, no wait) */
++		}
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(fPeriodAbs * (from - line) / fBeamLines, &ns);
++		waited = true;
++		IODelay((unsigned)(ns / NSEC_PER_USEC) + 20);
++	}
++	if (waited) {
++		fStatBeam++;
++	}
++	return mach_absolute_time();
++}
++
+ void
+ AppleCLCD::presentThread(void *arg, __unused wait_result_t result)
+ {
+@@ -869,6 +953,9 @@
+ 		} else {
+ 			fDraw = target >= 0 ? fFlipVA[target] : fFlipCount ? fFlipVA[fFlipPending >= 0 ? fFlipPending : fFlipFront] : fPixels;
+ 			fDrawRow = target >= 0 || (fFlipCount && fFlipPending >= 0) ? fFlipStride : fFlipCount ? fFrontStride : fRowBytes;
++			if (fFlipCount == 0 && fBeamLines != 0) {
++				began = waitForBeam();          /* (xnu 0179) not while the beam would show half of it */
++			}
+ 			shown = present(rec);
+ 		}
+ 		int flipTo = gpuFrame >= 0 ? gpuFrame : target;
+--- a/bsd/dev/sweet_display.c
++++ b/bsd/dev/sweet_display.c
+@@ -43,6 +43,8 @@
+ bool sweet_flip(uint64_t phys, uint32_t stride);
+ bool sweet_flip_latched(void);
+ uint32_t sweet_flip_frame_count(void);
++bool sweet_beam_init(uint32_t *lines, uint32_t *first, uint32_t *mhz);
++uint32_t sweet_beam_line(void);
+ 
+ static inline uint32_t
+ rd(vm_offset_t address)
+@@ -268,4 +270,82 @@
+ {
+ 	return intf != 0 ? rd(intf + INTF_FRAME_COUNT) : 0;
+ }
++
++/*
++ * (xnu 0179) The panel's beam: INTF_1's line counter (dpu_hw_intf.c: LINE_COUNT 0x0b0, counted while FRAME_LINE_COUNT_EN
++ * 0x0a8 is set). The framebuffer is copied into the buffer the panel scans; begun when the beam is near the end of the
++ * picture, the copy (about 2 ms) stays behind this scan and ahead of the next one: nothing is torn.
++ */
++#define INTF_HSYNC_CTL          0x008   /* period << 16 | pulse, in pixel clocks */
++#define INTF_VSYNC_PERIOD_F0    0x00c   /* in pixel clocks */
++#define INTF_DISPLAY_V_START_F0 0x01c
++#define INTF_FRAME_LINE_COUNT_EN 0x0a8
++#define INTF_LINE_COUNT         0x0b0
++
++static vm_offset_t beam_intf;
++static uint32_t beam_lines, beam_first;
++
++uint32_t
++sweet_beam_line(void)
++{
++	return beam_intf != 0 ? rd(beam_intf + INTF_LINE_COUNT) : 0xffffffffu;
++}
++
++/* the beam well inside the picture (its line, the frame counter and the time then); false: it does not move */
++static bool
++beam_sample(uint32_t *line, uint32_t *frame, uint64_t *when)
++{
++	for (int i = 0; i < 400; i++) {
++		*frame = rd(beam_intf + INTF_FRAME_COUNT);
++		*when = mach_absolute_time();
++		*line = rd(beam_intf + INTF_LINE_COUNT);
++		if (*line > beam_first + 200 && *line < beam_lines / 2 && rd(beam_intf + INTF_FRAME_COUNT) == *frame) {
++			return true;
++		}
++		delay_for_interval(100, NSEC_PER_USEC);
++	}
++	return false;
++}
++
++/* The panel's lines in a frame, the picture's first one, and the frames in 1000 s, measured over 0.1 s. Thread context. */
++bool
++sweet_beam_init(uint32_t *lines, uint32_t *first, uint32_t *mhz)
++{
++	uint32_t l0, l1, f0, f1, htotal;
++	uint64_t t0, t1, ns = 0;
++
++	if (beam_intf == 0) {
++		beam_intf = ml_io_map(INTF_PHYS, INTF_SIZE);
++	}
++	if (beam_intf == 0 || (htotal = rd(beam_intf + INTF_HSYNC_CTL) >> 16) == 0) {
++		return false;
++	}
++	beam_lines = rd(beam_intf + INTF_VSYNC_PERIOD_F0) / htotal;
++	beam_first = rd(beam_intf + INTF_DISPLAY_V_START_F0) / htotal;
++	if (beam_lines < 1000 || beam_lines > 8000 || beam_first + 200 >= beam_lines / 2) {
++		return false;
++	}
++	if ((rd(beam_intf + INTF_FRAME_LINE_COUNT_EN) & 3) != 3) {
++		wr(beam_intf + INTF_FRAME_LINE_COUNT_EN, 3);
++	}
++	if (!beam_sample(&l0, &f0, &t0)) {
++		printf("SWEET BEAM: the line counter does not move (%u)\n", rd(beam_intf + INTF_LINE_COUNT));
++		return false;
++	}
++	delay_for_interval(100, NSEC_PER_MSEC);
++	if (!beam_sample(&l1, &f1, &t1)) {
++		return false;
++	}
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	int64_t moved = (int64_t)(f1 - f0) * beam_lines + (int64_t)l1 - (int64_t)l0;
++	if (moved <= 0 || ns == 0) {
++		return false;
++	}
++	*mhz = (uint32_t)((uint64_t)moved * 1000000000000ull / (beam_lines * ns));
++	*lines = beam_lines;
++	*first = beam_first;
++	printf("SWEET BEAM: %u lines of %u clocks, the picture from line %u: %u.%03u Hz\n", beam_lines, htotal, beam_first,
++	    *mhz / 1000, *mhz % 1000);
++	return true;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */

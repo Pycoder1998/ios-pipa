@@ -7,4 +7,4 @@ Built on GitHub's macOS arm64 runners by `.github/workflows/xnu.yml`, using
 - `patches/*.patch` are copied into the build script's patch dir and applied to the xnu tree with `git apply`.
 - Output: `kernel.<config>.vmapple` (later: our own SWEET machine config) as a workflow artifact.
 
-Fetch the latest build: `gh run download -R aTechGeekDev/project-BadApple -n xnu-kernel -D xnu/out`
+Fetch the latest build: `gh run download -R aTechGeekDev/project-BadApple -n xnu-kernel-macos-15 -D xnu/out` (or `xnu-kernel-macos-15-intel`, whichever job finished)

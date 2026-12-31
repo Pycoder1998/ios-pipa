@@ -1,0 +1,97 @@
+--- a/bsd/dev/sweet_backlight.c
++++ b/bsd/dev/sweet_backlight.c
+@@ -778,6 +778,31 @@
+ 	if (fade_ms > 2000) {
+ 		fade_ms = 2000;
+ 	}
++	/*
++	 * Xiaomi Pad 6 (pipa): the KTZ8866 first. The PM8150L's WLED blocks are in the arbiter on this tablet as well,
++	 * though nothing hangs on them, so looking for the WLED first (0174) ends there and the slider does nothing.
++	 */
++	{
++		uint8_t cfg = 0;
++
++		use_ktz = true;
++		if (!ktz_i2c_init()) {
++			say("apollo backlight: KTZ8866: SE11 init failed; trying the WLED\n");
++		} else if (!read_level(&level) || !ktz_read_reg(KTZ_REG_BL_CFG, &cfg)) {
++			say("apollo backlight: KTZ8866: read failed; trying the WLED\n");
++		} else {
++			module = 0;
++			maximum = KTZ_MAX_BRIGHTNESS;
++			lit = (cfg & KTZ_BL_EN_BIT) != 0;
++			if (lit && level == 0) {
++				level = 0x3f1u;
++			}
++			say("apollo backlight: KTZ8866 @ SE11 0x11: cfg=%#x %s at %u of %u (%u%%)\n",
++			    cfg, lit ? "on" : "OFF", level, maximum, (uint32_t)((uint64_t)level * 100 / maximum));
++			goto start_fade;
++		}
++		use_ktz = false;
++	}
+ 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
+ 	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
+ 	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_REGION_SIZE);
+@@ -786,27 +811,8 @@
+ 		channels = ARB_MAX_CHANNELS;
+ 	}
+ 	if (!find_channel(&ctrl, channels) || !find_channel(&sink, channels)) {
+-		/* Fallback: Xiaomi Pad 6 (pipa) KTZ8866 I2C backlight on QUPv3 SE11. */
+-		uint8_t cfg = 0;
+-		if (!ktz_i2c_init()) {
+-			say("apollo backlight: KTZ8866 SE11 init failed: left alone\n");
+-			return;
+-		}
+-		use_ktz = true;
+-		module = 0;
+-		maximum = KTZ_MAX_BRIGHTNESS;
+-		if (!read_level(&level) || !ktz_read_reg(KTZ_REG_BL_CFG, &cfg)) {
+-			say("apollo backlight: KTZ8866 read failed: left alone\n");
+-			use_ktz = false;
+-			return;
+-		}
+-		lit = (cfg & KTZ_BL_EN_BIT) != 0;
+-		if (lit && level == 0) {
+-			level = 0x3f1u;
+-		}
+-		say("apollo backlight: KTZ8866 @ SE11 0x11: cfg=%#x %s at %u of %u (%u%%)\n",
+-		    cfg, lit ? "on" : "OFF", level, maximum, (uint32_t)((uint64_t)level * 100 / maximum));
+-		goto start_fade;
++		say("apollo backlight: no WLED either: left alone\n");
++		return;
+ 	}
+ 	ctrl.writes = ml_io_map(ARB_CHANNELS_PHYS + 0x10000UL * ctrl.channel, 0x1000);
+ 	sink.writes = ml_io_map(ARB_CHANNELS_PHYS + 0x10000UL * sink.channel, 0x1000);
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -4,7 +4,7 @@
+  *   - sweetbattery=1 (default; =0 disables): PM8150B (SID 2) FG-gen4 telemetry
+  *     (0x4009 MONOTONIC_SOC, 0x41a0 VBATT, 0x41a2 IBATT, 8840 mAh).
+  *     Falls back to legacy PM6150 (SID 0) if FG-gen4 is absent.
+- *   - sweetcharge=1 (default; =0 observer-only): clears USBIN_SUSPEND (0x1340),
++ *   - sweetcharge=1 (default 0, observer-only; 0175): clears USBIN_SUSPEND (0x1340),
+  *     sets USBIN ICL (0x1370, 50 mA/LSB) conservatively from Type-C Rp status
+  *     (0x1506; sweetusb_icl=<mA> overrides within 100..3000 mA), and asserts
+  *     CHGR_CHARGING_ENABLE_CMD (0x1042 bit 0) when USB is present without faults.
+@@ -304,6 +304,12 @@
+ 	uint32_t sig = ((uint32_t)external << 31) | ((uint32_t)(charger & 7u) << 24) |
+ 	    ((uint32_t)typec << 16) | ((uint32_t)cmdEn << 8) | (uint32_t)iclCfg;
+ 	if (sig != fLastChargeSig) {
++		/* read only: the limits the firmware left (10 mV over 3600 mV, 50 mA; Linux smb5-reg.h, qpnp-smb5.c) */
++		uint8_t fv = 0, fcc = 0;
++		bool haveFv = sweet_spmi_read(2, 0x1070u, &fv) == 0, haveFcc = sweet_spmi_read(2, 0x1061u, &fcc) == 0;
++		IOLog("SWEET CHARGE: limits: float %umV%s, charge current %umA%s, control %s\n",
++		    3600u + 10u * fv, haveFv ? "" : " (NOT READ)", 50u * fcc, haveFcc ? "" : " (NOT READ)",
++		    fChargeCtrl ? "on" : "off");
+ 		IOLog("SWEET CHARGE: usb=%d(0x%02x) typec=0x%02x chgr=0x%02x err=0x%02x temp=0x%02x path=0x%02x en=0x%02x il=0x%02x icl=%umA %umV %dmA\n",
+ 		    external, usb, typec, charger, error, temperature, path, cmdEn, cmdIl,
+ 		    (unsigned)iclCfg * 50u, mv, ma);
+@@ -406,7 +412,7 @@
+ 		return false;
+ 	}
+ 	int real = 1;
+-	int charge = 1;
++	int charge = 0; /* observer only until the float voltage and charge current are known to be right */
+ 	uint32_t icl = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	(void)PE_parse_boot_argn("sweetcharge", &charge, sizeof(charge));

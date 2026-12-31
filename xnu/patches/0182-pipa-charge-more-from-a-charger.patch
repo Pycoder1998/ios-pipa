@@ -1,0 +1,210 @@
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -41,6 +41,28 @@
+ #define SMB5_SNK_DAM_1500MA_BIT         0x20u
+ #define SMB5_SNK_DAM_500MA_BIT          0x40u
+ 
++/* (xnu 0182) the kind of charger and how its current is limited (smb5-reg.h of the vendor's kernel) */
++#define SMB5_FLOAT_CFG                  0x1070u
++#define SMB5_ICL_STS                    0x1107u /* the limit in force, 50 mA */
++#define SMB5_AICL_STS                   0x110au
++#define SMB5_APSD_STS                   0x1307u
++#define SMB5_APSD_DONE_BIT              0x01u
++#define SMB5_APSD_RESULT                0x1308u
++#define SMB5_APSD_FLOAT_BIT             0x10u
++#define SMB5_APSD_DCP_BIT               0x08u
++#define SMB5_APSD_CDP_BIT               0x04u
++#define SMB5_APSD_OCP_BIT               0x02u
++#define SMB5_CMD_APSD                   0x1341u
++#define SMB5_CMD_ICL_OVERRIDE           0x1342u
++#define SMB5_USBIN_LOAD_CFG             0x1365u
++#define SMB5_ICL_AFTER_APSD_BIT         0x10u
++#define SMB5_USBIN_ICL_OPTIONS          0x1366u
++#define SMB5_ICL_HC_MODE_BIT            0x01u
++#define SMB5_USBIN_AICL_OPTIONS         0x1380u
++#define SMB5_AICL_EN_BIT                0x04u
++#define SMB5_AICL_CMD                   0x1644u
++#define PIPA_FLOAT_CFG                  84u     /* 4440 mV, the vendor's limit without its fast charging (non-fcc-fv-max-uv) */
++
+ #define PIPA_BATT_MAH                   8840u
+ #define SWEET_BATT_MAH                  5020u
+ 
+@@ -57,6 +79,9 @@
+ 	bool fTimerAdded, fRunning, fReal, fChargeCtrl, fExternal;
+ 	unsigned fIclOverrideMA;
+ 	int fLastMode;
++	bool fWasExternal;      /* (xnu 0182) */
++	unsigned fPlugPolls;    /* polls since the cable came */
++	bool maskedWrite(unsigned addr, uint8_t mask, uint8_t value);
+ 	uint32_t fLastChargeSig;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -87,6 +112,8 @@
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = fChargeCtrl = fExternal = false;
+ 	fIclOverrideMA = 0;
++	fWasExternal = false;
++	fPlugPolls = 0;
+ 	fLastChargeSig = 0xffffffffu;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+@@ -246,6 +273,18 @@
+ 	return (((unsigned)raw - 1u) * 98u + 126u) / 253u + 1u;
+ }
+ 
++bool
++SweetBattery::maskedWrite(unsigned addr, uint8_t mask, uint8_t value)
++{
++	uint8_t now = 0;
++
++	if (sweet_spmi_read(2, addr, &now) != 0) {
++		return false;
++	}
++	uint8_t next = (uint8_t)((now & ~mask) | (value & mask));
++	return next == now || sweet_spmi_write(2, addr, next) == 0;
++}
++
+ void
+ SweetBattery::manageSmb5(bool external, bool fault, uint8_t usb, uint8_t path,
+     uint8_t charger, uint8_t error, uint8_t temperature, unsigned mv, int ma)
+@@ -255,6 +294,35 @@
+ 	bool haveIl = sweet_spmi_read(2, SMB5_USBIN_CMD_IL, &cmdIl) == 0;
+ 	bool haveIcl = sweet_spmi_read(2, SMB5_USBIN_ICL_CFG, &iclCfg) == 0;
+ 	bool haveTypec = sweet_spmi_read(2, SMB5_TYPEC_SNK_STS, &typec) == 0;
++
++	/*
++	 * (xnu 0182) The firmware leaves the input at 500 mA whatever is plugged in, less than the tablet uses with the display
++	 * on. A plain USB charger is told from a computer by its data lines (APSD): looked at anew when a cable comes, used
++	 * from the next poll on. The input regulator (AICL) lowers the current by itself if the charger cannot give it.
++	 */
++	uint8_t apsd = 0, apsdSts = 0, aicl = 0;
++	bool haveApsd = sweet_spmi_read(2, SMB5_APSD_STS, &apsdSts) == 0 && (apsdSts & SMB5_APSD_DONE_BIT) != 0 &&
++	    sweet_spmi_read(2, SMB5_APSD_RESULT, &apsd) == 0;
++	bool aiclOn = sweet_spmi_read(2, SMB5_USBIN_AICL_OPTIONS, &aicl) == 0 && (aicl & SMB5_AICL_EN_BIT) != 0;
++	if (fChargeCtrl) {
++		uint8_t fv = 0;
++		if (sweet_spmi_read(2, SMB5_FLOAT_CFG, &fv) == 0 && fv > PIPA_FLOAT_CFG &&
++		    sweet_spmi_write(2, SMB5_FLOAT_CFG, PIPA_FLOAT_CFG) == 0) {
++			IOLog("SWEET CHARGE: float voltage %umV -> %umV\n", 3600u + 10u * fv, 3600u + 10u * PIPA_FLOAT_CFG);
++		}
++		if (external && !fWasExternal) {
++			fPlugPolls = 0;
++			haveApsd = false;
++			(void)sweet_spmi_write(2, SMB5_CMD_APSD, 1);
++		} else if (external && fPlugPolls < 1000u) {
++			fPlugPolls++;
++		}
++		if ((!external || fault) && haveIcl && iclCfg > 10u && sweet_spmi_write(2, SMB5_USBIN_ICL_CFG, 10u) == 0) {
++			IOLog("SWEET CHARGE: input back to 500mA (%s)\n", fault ? "fault" : "no cable");
++			iclCfg = 10u;   /* the next cable may be a computer's */
++		}
++		fWasExternal = external;
++	}
+ 
+ 	if (external && fChargeCtrl && !fault) {
+ 		/* 1. Ensure USB input is not suspended. */
+@@ -280,6 +348,19 @@
+ 				targetMA = 500u;
+ 			}
+ 		}
++		/* (xnu 0182) by the data lines, where the cable itself promises only the default */
++		if (targetMA == 500u && fPlugPolls >= 1u && haveApsd) {
++			if (apsd & SMB5_APSD_DCP_BIT) {
++				targetMA = 2000u;       /* a charger (also QC, at 5 V) */
++			} else if (apsd & (SMB5_APSD_CDP_BIT | SMB5_APSD_OCP_BIT)) {
++				targetMA = 1500u;
++			} else if (apsd & SMB5_APSD_FLOAT_BIT) {
++				targetMA = 900u;        /* a charger with open data lines, or a computer not recognised */
++			}
++		}
++		if ((temperature & 0x30u) != 0 || !aiclOn) {
++			targetMA = 500u;                /* the battery warm or cold, or nothing to protect a weak charger */
++		}
+ 		if (fIclOverrideMA >= 100u) {
+ 			targetMA = fIclOverrideMA > 3000u ? 3000u : fIclOverrideMA;
+ 		}
+@@ -289,6 +370,17 @@
+ 				IOLog("SWEET CHARGE: set USBIN ICL %umA -> %umA (typec=0x%02x)\n",
+ 				    (unsigned)iclCfg * 50u, (unsigned)targetCfg * 50u, typec);
+ 				iclCfg = targetCfg;
++				/* (xnu 0182) the register holds in "high current" mode only (smblib_icl_override, SW_OVERRIDE_HC_MODE) */
++				bool mode = true;
++				if (targetMA > 500u) {
++					mode = maskedWrite(SMB5_USBIN_ICL_OPTIONS, SMB5_ICL_HC_MODE_BIT, SMB5_ICL_HC_MODE_BIT);
++					mode = maskedWrite(SMB5_CMD_ICL_OVERRIDE, 0x01u, 0) && mode;
++					mode = maskedWrite(SMB5_USBIN_LOAD_CFG, SMB5_ICL_AFTER_APSD_BIT, SMB5_ICL_AFTER_APSD_BIT) && mode;
++				}
++				(void)sweet_spmi_write(2, SMB5_AICL_CMD, 1);
++				if (!mode) {
++					IOLog("SWEET CHARGE: the input's mode could not be set\n");
++				}
+ 			}
+ 		}
+ 		/* 3. Enable charging command bit if clear. */
+@@ -301,6 +393,19 @@
+ 		}
+ 	}
+ 
++	uint8_t iclNow = 0, options = 0, load = 0, override = 0;
++	(void)sweet_spmi_read(2, SMB5_ICL_STS, &iclNow);
++	(void)sweet_spmi_read(2, SMB5_USBIN_ICL_OPTIONS, &options);
++	(void)sweet_spmi_read(2, SMB5_USBIN_LOAD_CFG, &load);
++	(void)sweet_spmi_read(2, SMB5_CMD_ICL_OVERRIDE, &override);
++	if (external && (fPlugPolls <= 3u || fPlugPolls % 30u == 0)) {
++		IOLog("SWEET CHARGE: charger type 0x%02x (%s), input limit set %umA, in force %umA, options 0x%02x load 0x%02x "
++		    "override 0x%02x aicl 0x%02x, battery %umV %dmA\n", apsd, !haveApsd ? "not known yet" :
++		    (apsd & SMB5_APSD_DCP_BIT) ? "charger" : (apsd & SMB5_APSD_CDP_BIT) ? "charging port" :
++		    (apsd & SMB5_APSD_OCP_BIT) ? "other charger" : (apsd & SMB5_APSD_FLOAT_BIT) ? "open data lines" :
++		    (apsd & 1u) ? "computer" : "unknown", (unsigned)iclCfg * 50u, (unsigned)iclNow * 50u, options, load, override,
++		    aicl, mv, ma);
++	}
+ 	uint32_t sig = ((uint32_t)external << 31) | ((uint32_t)(charger & 7u) << 24) |
+ 	    ((uint32_t)typec << 16) | ((uint32_t)cmdEn << 8) | (uint32_t)iclCfg;
+ 	if (sig != fLastChargeSig) {
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -69,7 +69,7 @@
+ }
+ 
+ static bool
+-sp_write_allowed(unsigned sid, unsigned addr)
++sp_write_allowed(unsigned sid, unsigned addr, uint8_t value)
+ {
+ 	if (sid != 2) {
+ 		return false;
+@@ -80,7 +80,25 @@
+ 	 *   0x1340: USBIN_CMD_IL_REG             (bit 0 = USBIN_SUSPEND)
+ 	 *   0x1370: USBIN_CURRENT_LIMIT_CFG_REG  (50 mA / LSB)
+ 	 */
+-	return addr == 0x1042u || addr == 0x1340u || addr == 0x1370u;
++	switch (addr) {
++	case 0x1042u:
++	case 0x1340u:
++		return true;
++	case 0x1370u:
++		return value <= 60u;    /* 3000 mA */
++	/* (xnu 0182) */
++	case 0x1070u:                   /* float voltage, 3600 mV + 10 mV: never above the battery's 4470 mV */
++		return value >= 60u && value <= 87u;
++	case 0x1341u:                   /* CMD_APSD: look again what charger it is */
++	case 0x1644u:                   /* AICL_CMD: find the input current again */
++		return value == 1u;
++	case 0x1342u:                   /* CMD_ICL_OVERRIDE */
++	case 0x1365u:                   /* USBIN_LOAD_CFG */
++	case 0x1366u:                   /* USBIN_ICL_OPTIONS */
++		return true;
++	default:
++		return false;
++	}
+ }
+ 
+ int
+@@ -157,7 +175,7 @@
+ sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value)
+ {
+ 	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || addr > 0xffffu || !sp_write_allowed(sid, addr)) {
++	if (!sp_ready || addr > 0xffffu || !sp_write_allowed(sid, addr, value)) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);

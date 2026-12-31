@@ -1,0 +1,216 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -98,8 +98,8 @@
+ #define TOUCH_SPI_CFG        ((1u << 2) | (2u << 6))  /* func qup4, 6 mA, no pull */
+ 
+ #define TOUCH_MAX_FINGERS    10
+-#define TOUCH_ABS_X          1080
+-#define TOUCH_ABS_Y          2400
++#define TOUCH_ABS_X          1800
++#define TOUCH_ABS_Y          2880
+ 
+ /* NT36xxx SPI protocol (Novatek nt36xxx_spi driver) */
+ #define NVT_SPI_HDR          2              /* address byte + dummy byte */
+@@ -110,28 +110,30 @@
+  * apollo-q-oss, drivers/input/touchscreen/nt36672c): nt36xxx_mem_map.h
+  * NT36675_memory_map and nvt_ts_check_chip_ver_trim().
+  */
+-#define NVT_SWRST_N8_ADDR    0x3f0feu       /* DT novatek,swrst-n8-addr */
+-#define NVT_SPI_RD_FAST_ADDR 0x3f310u       /* DT novatek,spi-rd-fast-addr */
+-#define NVT_TRIM_ADDR        0x1f64eu       /* page 0x1f600, offset 0x4e */
+-#define NVT_TRIM_LEN         6              /* NT36675: 0c/0e xx xx 72 66 03 */
+-#define NVT_EVENT_BUF_ADDR   0x22d00u       /* NT36675 EVENT_BUF_ADDR */
++/* Xiaomi Pad 6 (pipa) Novatek NT36532 register map (page = hi<<15 | mid<<7). */
++#define NVT_SWRST_N8_ADDR    0x1fb43eu      /* hi=0x3f mid=0x68 reg=0x3e */
++#define NVT_SPI_RD_FAST_ADDR 0x1fb535u      /* hi=0x3f mid=0x6a reg=0x35 */
++#define NVT_TRIM_ADDR        0x1fb104u      /* hi=0x3f mid=0x62 reg=0x04 */
++#define NVT_TRIM_LEN         6              /* NT36532: xx xx xx 32 65 03 */
++#define NVT_EVENT_BUF_ADDR   0x125800u      /* NT36532 EVENT_BUF_ADDR */
+ #define NVT_POINT_DATA_LEN   65
+-/* Host download with HW CRC (NT36675: carrier_system 2, hw_crc 2) */
++/* Host download with HW CRC (NT36532) */
+ #define NVT_EVENT_MAP_HOST_CMD 0x50u
+ #define NVT_EVENT_MAP_RESET_COMPLETE 0x60u
+ #define NVT_RESET_STATE_INIT 0xa0u
+ #define NVT_RESET_STATE_MAX  0xafu
+-#define NVT_BOOT_RDY_ADDR    0x3f10du
+-#define NVT_BLD_CRC_EN_ADDR  0x3f30eu
+-#define NVT_ILM_DES_ADDR     0x3f128u
+-#define NVT_ILM_LENGTH_ADDR  0x3f118u
+-#define NVT_G_ILM_CHECKSUM_ADDR 0x3f100u
+-#define NVT_DLM_DES_ADDR     0x3f12cu
+-#define NVT_DLM_LENGTH_ADDR  0x3f130u
+-#define NVT_G_DLM_CHECKSUM_ADDR 0x3f104u
+-#define NVT_BLD_ILM_DLM_CRC_ADDR 0x3f133u
+-#define NVT_R_ILM_CHECKSUM_ADDR 0x3f120u
+-#define NVT_R_DLM_CHECKSUM_ADDR 0x3f124u
++#define NVT_HW_CRC_FLAG_ADDR 0x1fc925u      /* hi=0x3f mid=0x92 reg=0x25 */
++#define NVT_BOOT_RDY_ADDR    0x1fb50du
++#define NVT_BLD_CRC_EN_ADDR  0x1fb70eu
++#define NVT_ILM_DES_ADDR     0x1fb528u
++#define NVT_ILM_LENGTH_ADDR  0x1fb518u
++#define NVT_G_ILM_CHECKSUM_ADDR 0x1fb500u
++#define NVT_DLM_DES_ADDR     0x1fb52cu
++#define NVT_DLM_LENGTH_ADDR  0x1fb530u
++#define NVT_G_DLM_CHECKSUM_ADDR 0x1fb504u
++#define NVT_BLD_ILM_DLM_CRC_ADDR 0x1fb533u
++#define NVT_R_ILM_CHECKSUM_ADDR 0x1fb520u
++#define NVT_R_DLM_CHECKSUM_ADDR 0x1fb524u
+ #define NVT_FW_CHUNK         4096u
+ #define NVT_MAX_PARTITIONS   32u
+ #define NVT_XFER_MAX         (NVT_SPI_HDR + NVT_POINT_DATA_LEN)
+@@ -546,10 +548,10 @@
+ 	touch_wait_ms(5);                                /* tBRST2FR */
+ 	int fe = nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00); /* SPI_RD_FAST off */
+ 	int re = nvt_read(NVT_TRIM_ADDR, id, sizeof(id));
+-	bool nt36675 = id[3] == 0x72 && id[4] == 0x66 && id[5] == 0x03;
++	bool nt36532 = id[3] == 0x32 && id[4] == 0x65 && id[5] == 0x03;
+ 	printf("SWEET TOUCH: NT36xxx reset=%d rdfast=%d id-read=%d trim id %02x %02x %02x %02x %02x %02x%s\n",
+ 	    we, fe, re, id[0], id[1], id[2], id[3], id[4], id[5],
+-	    nt36675 ? " = NT36675" : " (not NT36675's 72 66 03)");
++	    nt36532 ? " = NT36532" : " (not NT36532's 32 65 03)");
+ }
+ 
+ /* ---------- firmware host download (Xiaomi nt36xxx_fw_update.c) ---------- */
+@@ -593,9 +595,12 @@
+ nvt_parse_header(const uint8_t *fw, size_t size)
+ {
+ 	uint32_t end = nvt_word(fw);
+-	unsigned info = 0, ovly = (fw[0x28] & 0x10) ? (fw[0x28] & 0x0fu) : 0;
++	bool dual = (fw[0x20] & 0x02u) != 0;
++	unsigned info = 0, ovly = dual ? 1u : 0u;
+ 	for (uint32_t pos = 0x30; pos < end; pos += 0x10)
+ 		info++;
++	if (dual)
++		info >>= 1;
+ 	nvt_nparts = 2 + ovly + info;
+ 	if (nvt_nparts > NVT_MAX_PARTITIONS) {
+ 		printf("SWEET TOUCH: fw has %u partitions (max %u)\n", nvt_nparts, NVT_MAX_PARTITIONS);
+@@ -609,8 +614,8 @@
+ 			p->size = nvt_word(fw + 8 + 12 * i);
+ 			p->crc = nvt_word(fw + 0x18 + 4 * i);
+ 		} else {
+-			uint32_t pos = i < 2 + info ? 0x30 + 0x10 * (i - 2) :
+-			    nvt_parts[1].bin + 0x10 * (i - 2 - info);
++			/* NT36532 dual header banks place the extra partition descriptor at end - 0x10. */
++			uint32_t pos = i < 2 + info ? 0x30 + 0x10 * (i - 2) : (end - 0x10u);
+ 			if (pos + 16 > size)
+ 				return false;
+ 			p->sram = nvt_word(fw + pos);
+@@ -664,7 +669,7 @@
+ {
+ 	(void)nvt_set_page(des);
+ 	(void)nvt_write_le(des, sram & 0xffffffu, 3);
+-	(void)nvt_write_le(len_addr, size & 0x1ffffu, 3);   /* hw_crc 2: 4-byte write, 17 bits */
++	(void)nvt_write_le(len_addr, size & 0xffffffu, 3);  /* NT36532: full 24-bit length */
+ 	(void)nvt_write_le(gcrc_addr, crc, 4);
+ }
+ 
+@@ -704,8 +709,13 @@
+ 
+ 	for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+ 		(void)nvt_write_addr(NVT_SWRST_N8_ADDR, 0x69);       /* bootloader reset */
+-		touch_wait_ms(5);
+-		(void)nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00);
++		touch_wait_ms(20);
++		/* NT36532: program ILM/DLM CRC banks and arm HW CRC (0x1fc925 = 0x56) before SRAM load. */
++		nvt_set_crc_bank(NVT_ILM_DES_ADDR, nvt_parts[0].sram, NVT_ILM_LENGTH_ADDR,
++		    nvt_parts[0].size, NVT_G_ILM_CHECKSUM_ADDR, nvt_parts[0].crc);
++		nvt_set_crc_bank(NVT_DLM_DES_ADDR, nvt_parts[1].sram, NVT_DLM_LENGTH_ADDR,
++		    nvt_parts[1].size, NVT_G_DLM_CHECKSUM_ADDR, nvt_parts[1].crc);
++		(void)nvt_write_addr(NVT_HW_CRC_FLAG_ADDR, 0x56);
+ 		bool ok = true;
+ 		for (unsigned i = 0; i < nvt_nparts && ok; ++i) {
+ 			/* Linux writes size + 1 bytes; stay inside the file. */
+@@ -719,17 +729,26 @@
+ 			printf("SWEET TOUCH: fw SRAM write failed (attempt %u)\n", attempt);
+ 			continue;
+ 		}
+-		nvt_set_crc_bank(NVT_ILM_DES_ADDR, nvt_parts[0].sram, NVT_ILM_LENGTH_ADDR,
+-		    nvt_parts[0].size, NVT_G_ILM_CHECKSUM_ADDR, nvt_parts[0].crc);
+-		nvt_set_crc_bank(NVT_DLM_DES_ADDR, nvt_parts[1].sram, NVT_DLM_LENGTH_ADDR,
+-		    nvt_parts[1].size, NVT_G_DLM_CHECKSUM_ADDR, nvt_parts[1].crc);
+-		uint8_t en = 0;                                       /* BLD CRC enable */
+-		(void)nvt_read(NVT_BLD_CRC_EN_ADDR, &en, 1);
+-		(void)nvt_write_addr(NVT_BLD_CRC_EN_ADDR, en | 0x80u);
+-		(void)nvt_write_addr(st.evbuf | NVT_EVENT_MAP_RESET_COMPLETE, 0x00);
+-		(void)nvt_write_addr(st.evbuf | NVT_EVENT_MAP_HOST_CMD, 0xae); /* FW CRC on */
++		/* Wait for HW CRC trigger register to clear (up to 200 ms). */
++		uint8_t crc_wait = 0xff;
++		for (unsigned w = 0; w < 200; ++w) {
++			if (nvt_read(NVT_HW_CRC_FLAG_ADDR, &crc_wait, 1) != 0)
++				break;
++			if (crc_wait == 0)
++				break;
++			touch_wait_ms(1);
++		}
++		if (crc_wait != 0) {
++			printf("SWEET TOUCH: NT36532 HW CRC flag stuck %#x (attempt %u)\n", crc_wait, attempt);
++			continue;
++		}
++		(void)nvt_set_page(st.evbuf | NVT_EVENT_MAP_RESET_COMPLETE);
++		uint8_t clr[7] = { NVT_SPI_WRITE(NVT_EVENT_MAP_RESET_COMPLETE), 0, 0, 0, 0, 0, 0 };
++		(void)nvt_write(clr, sizeof(clr));
++		uint8_t cmd[3] = { NVT_SPI_WRITE(NVT_EVENT_MAP_HOST_CMD), 0xae, 0x00 };
++		(void)nvt_write(cmd, sizeof(cmd));
+ 		(void)nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);          /* boot ready */
+-		touch_wait_ms(5);
++		touch_wait_ms(50);
+ 		uint8_t state[5] = { 0 };
+ 		for (unsigned t = 0; t <= 20; ++t) {
+ 			(void)nvt_read(st.evbuf | NVT_EVENT_MAP_RESET_COMPLETE, state, sizeof(state));
+@@ -784,8 +803,9 @@
+ 		if (id == 0 || id > TOUCH_MAX_FINGERS || (status != 1 && status != 2))
+ 			continue;
+ 		id -= 1;
+-		int x = (p[1] << 4) | (p[3] >> 4);
+-		int y = (p[2] << 4) | (p[3] & 0x0f);
++		/* NT36532: 16-bit big-endian 0.1-pixel coordinates. */
++		int x = (int)(((unsigned)p[1] << 8) | p[2]) / 10;
++		int y = (int)(((unsigned)p[3] << 8) | p[4]) / 10;
+ 		if (x >= TOUCH_ABS_X) x = TOUCH_ABS_X - 1;
+ 		if (y >= TOUCH_ABS_Y) y = TOUCH_ABS_Y - 1;
+ 		now |= 1u << id;
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -473,23 +473,19 @@
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	x = x < 0 ? 0 : (x > 1799 ? 1799 : x);
++	y = y < 0 ? 0 : (y > 2879 ? 2879 : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+-	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++	/* Xiaomi Pad 6 (pipa): native 1800x2880 panel coordinates. */
++	IOFixed nx = (IOFixed)(((int64_t)x << 16) / 1800);
++	IOFixed ny = (IOFixed)(((int64_t)y << 16) / 2880);
+ 	if (fFit) {
+-		/*
+-		 * (xnu 0150) The display is the whole 1125x2436 scaled by 24/25 onto the panel, 2338 lines with 31 black
+-		 * above: across, the panel's width is the display's; down, the line in the picture scaled back.
+-		 */
+ 		int64_t ly = ((int64_t)y - fFitBand) * 25 / 24;
+ 
+ 		ly = ly < 0 ? 0 : ly > fLogicalH - 1 ? fLogicalH - 1 : ly;
+-		nx = (IOFixed)(((int64_t)x << 16) / 1080);
++		nx = (IOFixed)(((int64_t)x << 16) / 1800);
+ 		ny = (IOFixed)((ly << 16) / fLogicalH);
+ 	}
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+@@ -503,8 +499,8 @@
+ 		sweet_cpufreq_boost(0);
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1799 - SWEET_TOUCH_EDGE_PX ||
++		    y < SWEET_TOUCH_EDGE_PX || y > 2879 - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);

@@ -1,0 +1,303 @@
+--- a/bsd/dev/sweet_backlight.c
++++ b/bsd/dev/sweet_backlight.c
+@@ -223,12 +223,210 @@
+ #define WLED5_SINK_STR_SRC(n)   (0x73 + 0x10 * (n))             /* 0: module A, 1: module B */
+ #define WLED5_LOW_LIMIT_PERMILLE 1                              /* the lower limit of a lit WLED5: 0.1% */
+ 
+-static bool ready;                      /* the WLED was read and is as expected: brightness may be written */
++static bool ready;                      /* the backlight was read and is as expected: brightness may be written */
++static bool use_ktz;                    /* true: Xiaomi Pad 6 (pipa) KTZ8866 I2C backlight on QUPv3 SE11 */
+ static uint32_t module;                 /* 0: A, 1: B: the module the first string takes its current from */
+-static uint32_t maximum = 0xfff;        /* the brightness register's top: 12 or 15 bits */
++static uint32_t maximum = 0xfff;        /* the brightness register's top: 12 or 15 bits (0x7ff for KTZ8866) */
+ static uint32_t level;                  /* the brightness register's value now */
+ static bool lit = true;                 /* the module is enabled */
+ static uint32_t on_level;               /* apollo: the register's value while the display is on (what a fade in goes to) */
++
++/* ---- KTZ8866 I2C backlight on QUPv3 SE11 (Xiaomi Pad 6 / pipa, addr 0x11) ---------------------------- */
++extern bool apollo_rpmh_bcm_vote(const char *name, uint32_t ab, uint32_t ib);
++extern void apollo_gcc_vote(vm_offset_t vote_register, uint32_t bits);
++
++#define KTZ_ADDR                0x11u
++#define KTZ_REG_BRT_LSB         0x04u
++#define KTZ_REG_BRT_MSB         0x05u
++#define KTZ_REG_BL_CFG          0x08u
++#define KTZ_BL_EN_BIT           0x40u
++#define KTZ_MAX_BRIGHTNESS      0x7ffu
++#define KTZ_TLMM_GPIO60_PHYS    0x0f53c000UL
++#define KTZ_GCC_PHYS            0x00100000UL
++#define KTZ_GCC_VOTE            0x52008u
++#define KTZ_SE11_PHYS           0x00a8c000UL
++
++static vm_offset_t ktz_pins, ktz_gcc, ktz_se;
++static uint32_t ktz_fifo_depth;
++
++static uint32_t
++ktz_rcg_rate(uint32_t cfg, uint32_t m, uint32_t not_n_minus_m)
++{
++	static const uint32_t parent[8] = { 19200000u, 600000000u, 0, 0, 0, 0, 300000000u, 0 };
++	uint64_t hz = parent[(cfg >> 8) & 7u];
++	uint32_t divider = cfg & 0x1fu, mode = (cfg >> 12) & 3u;
++
++	if (divider) {
++		hz = hz * 2 / (divider + 1);
++	}
++	if (mode) {
++		uint32_t n = (~not_n_minus_m & 0xffffu) + (m & 0xffffu);
++		if (n) {
++			hz = hz * (m & 0xffffu) / n;
++		}
++	}
++	return (uint32_t)hz;
++}
++
++static bool
++ktz_i2c_init(void)
++{
++	uint32_t select = 0;
++
++	ktz_pins = ml_io_map(KTZ_TLMM_GPIO60_PHYS, 0x2000);
++	ktz_gcc = ml_io_map(KTZ_GCC_PHYS, 0x60000);
++	ktz_se = ml_io_map(KTZ_SE11_PHYS, 0x4000);
++	if (!ktz_pins || !ktz_gcc || !ktz_se) {
++		return false;
++	}
++	if (!apollo_rpmh_bcm_vote("QUP0", 1, 1)) {
++		return false;
++	}
++	apollo_gcc_vote(ktz_gcc + KTZ_GCC_VOTE, 0x3c0000u); /* wrap1 core_2x, core, m_ahb, s_ahb */
++	bool clocks_ok = false;
++	for (int i = 0; i < 1000; i++) {
++		uint32_t c2 = rd(ktz_gcc + 0x23140), c1 = rd(ktz_gcc + 0x23138);
++		uint32_t m = rd(ktz_gcc + 0x18004), s = rd(ktz_gcc + 0x18008);
++		if (!(c2 >> 31) && !(c1 >> 31) && !(m >> 31) && (!(s >> 31) || (s & 2u))) {
++			clocks_ok = true;
++			break;
++		}
++		delay_for_interval(10, NSEC_PER_USEC);
++	}
++	if (!clocks_ok) {
++		return false;
++	}
++	if (rd(ktz_gcc + 0x183b4) & 1u) {
++		bool found = false;
++		for (uint32_t lvl = 0; lvl < 8; lvl++) {
++			if (ktz_rcg_rate(rd(ktz_gcc + 0x183bc + 4 * lvl),
++			    rd(ktz_gcc + 0x183fc + 4 * lvl),
++			    rd(ktz_gcc + 0x1843c + 4 * lvl)) == 19200000u) {
++				select = lvl;
++				found = true;
++				break;
++			}
++		}
++		if (!found) {
++			return false;
++		}
++	} else {
++		wr(ktz_gcc + 0x183a4, (rd(ktz_gcc + 0x183a4) & ~0x371fu) | 1u);
++		wr(ktz_gcc + 0x183a0, rd(ktz_gcc + 0x183a0) | 1u);
++		int i;
++		for (i = 0; i < 500 && (rd(ktz_gcc + 0x183a0) & 1u); i++) {
++			delay_for_interval(10, NSEC_PER_USEC);
++		}
++		if (rd(ktz_gcc + 0x183a0) & 1u) {
++			return false;
++		}
++	}
++	apollo_gcc_vote(ktz_gcc + KTZ_GCC_VOTE, 1u << 25); /* QUP1_S3 */
++	bool s3_ok = false;
++	for (int i = 0; i < 1000; i++) {
++		if (!(rd(ktz_gcc + 0x1839c) >> 31)) {
++			s3_ok = true;
++			break;
++		}
++		delay_for_interval(10, NSEC_PER_USEC);
++	}
++	if (!s3_ok) {
++		return false;
++	}
++	/* TLMM GPIO 60 (SDA) + GPIO 61 (SCL) -> qup11 (func=1, 2mA, no pull). */
++	wr(ktz_pins + 0x0000, 4u);
++	wr(ktz_pins + 0x1000, 4u);
++	if (((rd(ktz_se + 0x068) >> 8) & 0xffu) != 3u || (rd(ktz_se + 0x064) & 1u)) {
++		return false;
++	}
++	ktz_fifo_depth = (rd(ktz_se + 0xe24) >> 16) & 0x3fu;
++	if (ktz_fifo_depth < 4u) {
++		return false;
++	}
++	wr(ktz_se + 0xe18, 0);
++	wr(ktz_se + 0x618, 0xffffffffu);
++	wr(ktz_se + 0x648, 0xffffffffu);
++	wr(ktz_se + 0xc44, 0xffffffffu);
++	wr(ktz_se + 0xd44, 0xffffffffu);
++	wr(ktz_se + 0x028, rd(ktz_se + 0x028) | 0x7fu);
++	wr(ktz_se + 0xe30, rd(ktz_se + 0xe30) | 0x0fu);
++	wr(ktz_se + 0x024, 0x7fu);
++	wr(ktz_se + 0x020, 1u);
++	wr(ktz_se + 0x258, rd(ktz_se + 0x258) & ~1u);
++	wr(ktz_se + 0x810, ktz_fifo_depth - 3u);
++	wr(ktz_se + 0x814, ktz_fifo_depth - 2u);
++	wr(ktz_se + 0x80c, 0);
++	wr(ktz_se + 0xe1c, rd(ktz_se + 0xe1c) | 0x0fu);
++	wr(ktz_se + 0x614, rd(ktz_se + 0x614) | 0x7fc0007fu);
++	wr(ktz_se + 0x260, 0x0007f8feu);
++	wr(ktz_se + 0x284, 0x0007f8feu);
++	wr(ktz_se + 0x264, 0x000ffefeu);
++	wr(ktz_se + 0x288, 0x000ffefeu);
++	wr(ktz_se + 0x254, 0);
++	wr(ktz_se + 0x07c, select & 7u);
++	wr(ktz_se + 0x048, (2u << 4) | 1u);
++	wr(ktz_se + 0x278, (5u << 20) | (12u << 10) | 24u); /* 400 kHz @ 19.2 MHz */
++	return true;
++}
++
++static bool
++ktz_i2c_xfer(const uint8_t *tx, uint8_t *rx, uint32_t length, bool stop)
++{
++	uint32_t sent = 0, received = 0, status = 0;
++
++	for (int i = 0; i < 200 && (rd(ktz_se + 0x040) & 1u); i++) {
++		delay_for_interval(10, NSEC_PER_USEC);
++	}
++	wr(ktz_se + 0x618, 0xffffffffu);
++	wr(ktz_se + (tx ? 0x26c : 0x270), length);
++	wr(ktz_se + 0x600, ((tx ? 1u : 2u) << 27) | (KTZ_ADDR << 9) | (stop ? 0u : (1u << 2)));
++	for (int i = 0; i < 8000; i++) {
++		while (tx && sent < length && (rd(ktz_se + 0x800) & 0x0fffffffu) + 1u < ktz_fifo_depth) {
++			uint32_t word = 0;
++			for (int j = 0; j < 4 && sent < length; j++, sent++) {
++				word |= (uint32_t)tx[sent] << (8 * j);
++			}
++			wr(ktz_se + 0x700, word);
++		}
++		if (rx) {
++			uint32_t words = rd(ktz_se + 0x804) & 0x01ffffffu;
++			while (words--) {
++				uint32_t word = rd(ktz_se + 0x780);
++				for (int j = 0; j < 4 && received < length; j++) {
++					rx[received++] = (uint8_t)(word >> (8 * j));
++				}
++			}
++		}
++		status = rd(ktz_se + 0x610);
++		if (status & 0x33003c0eu) {
++			break;
++		}
++		if ((status & 1u) && (!rx || received == length)) {
++			wr(ktz_se + 0x618, status);
++			return true;
++		}
++		delay_for_interval(5, NSEC_PER_USEC);
++	}
++	wr(ktz_se + 0x604, 1u << 2);
++	for (int i = 0; i < 200 && !(rd(ktz_se + 0x610) & (1u << 4)); i++) {
++		delay_for_interval(50, NSEC_PER_USEC);
++	}
++	wr(ktz_se + 0x618, 0xffffffffu);
++	return false;
++}
++
++static bool
++ktz_read_reg(uint8_t reg, uint8_t *val)
++{
++	return ktz_i2c_xfer(&reg, NULL, 1, false) && ktz_i2c_xfer(NULL, val, 1, true);
++}
++
++static bool
++ktz_write_reg(uint8_t reg, uint8_t val)
++{
++	uint8_t buf[2] = { reg, val };
++	return ktz_i2c_xfer(buf, NULL, 2, true);
++}
+ static bool display_on = true;          /* (0154) the display's power as the framebuffer last said */
+ 
+ static void
+@@ -267,6 +465,14 @@
+ static bool
+ read_level(uint32_t *value)
+ {
++	if (use_ktz) {
++		uint8_t lo = 0, hi = 0;
++		if (!ktz_read_reg(KTZ_REG_BRT_LSB, &lo) || !ktz_read_reg(KTZ_REG_BRT_MSB, &hi)) {
++			return false;
++		}
++		*value = (uint32_t)(lo & 0x7u) | ((uint32_t)hi << 3);
++		return true;
++	}
+ 	uint8_t bytes[2];
+ 
+ 	if (spmi_read(&sink, WLED5_SINK_BRIGHT(module), bytes, 2) != NULL) {
+@@ -280,6 +486,32 @@
+ static bool
+ write_level(uint32_t brightness)
+ {
++	if (use_ktz) {
++		if (brightness > KTZ_MAX_BRIGHTNESS) {
++			brightness = KTZ_MAX_BRIGHTNESS;
++		}
++		if (brightness != 0 && brightness < 2u) {
++			brightness = 2u;
++		}
++		bool want_on = brightness != 0;
++		if (want_on != lit) {
++			if (!ktz_write_reg(KTZ_REG_BL_CFG, want_on ? 0x5fu : 0x1fu)) {
++				return false;
++			}
++			lit = want_on;
++			if (!want_on) {
++				delay_for_interval(10, NSEC_PER_MSEC);
++			}
++		}
++		if (!ktz_write_reg(KTZ_REG_BRT_LSB, (uint8_t)(brightness & 7u)) ||
++		    !ktz_write_reg(KTZ_REG_BRT_MSB, (uint8_t)(brightness >> 3))) {
++			return false;
++		}
++		if (brightness != 0) {
++			level = brightness;
++		}
++		return true;
++	}
+ 	uint8_t bytes[2], sync;
+ 	const char *problem;
+ 	uint32_t low = maximum * WLED5_LOW_LIMIT_PERMILLE / 1000;
+@@ -554,7 +786,27 @@
+ 		channels = ARB_MAX_CHANNELS;
+ 	}
+ 	if (!find_channel(&ctrl, channels) || !find_channel(&sink, channels)) {
+-		return;
++		/* Fallback: Xiaomi Pad 6 (pipa) KTZ8866 I2C backlight on QUPv3 SE11. */
++		uint8_t cfg = 0;
++		if (!ktz_i2c_init()) {
++			say("apollo backlight: KTZ8866 SE11 init failed: left alone\n");
++			return;
++		}
++		use_ktz = true;
++		module = 0;
++		maximum = KTZ_MAX_BRIGHTNESS;
++		if (!read_level(&level) || !ktz_read_reg(KTZ_REG_BL_CFG, &cfg)) {
++			say("apollo backlight: KTZ8866 read failed: left alone\n");
++			use_ktz = false;
++			return;
++		}
++		lit = (cfg & KTZ_BL_EN_BIT) != 0;
++		if (lit && level == 0) {
++			level = 0x3f1u;
++		}
++		say("apollo backlight: KTZ8866 @ SE11 0x11: cfg=%#x %s at %u of %u (%u%%)\n",
++		    cfg, lit ? "on" : "OFF", level, maximum, (uint32_t)((uint64_t)level * 100 / maximum));
++		goto start_fade;
+ 	}
+ 	ctrl.writes = ml_io_map(ARB_CHANNELS_PHYS + 0x10000UL * ctrl.channel, 0x1000);
+ 	sink.writes = ml_io_map(ARB_CHANNELS_PHYS + 0x10000UL * sink.channel, 0x1000);
+@@ -580,8 +832,9 @@
+ 	lit = (enable & WLED_CTRL_MOD_EN_BIT) != 0;
+ 	say("apollo backlight: module %c, %u bits: the firmware left it %s at %u of %u (%u%%)\n", 'A' + module,
+ 	    maximum == 0x7fff ? 15 : 12, lit ? "on" : "OFF", level, maximum, (uint32_t)((uint64_t)level * 100 / maximum));
++start_fade:
+ 	if (!lit || level == 0) {
+-		say("apollo backlight: the WLED is off: left alone\n");
++		say("apollo backlight: backlight is off: left alone\n");
+ 		return;
+ 	}
+ 	on_level = level;

@@ -1,0 +1,86 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -161,6 +161,7 @@
+ 
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
+ #define SWEET_FB_QUEUE                  8               /* (xnu 0176) swaps kept while the GPU draws them */
++#define SWEET_FB_HOLD_MS                100             /* (xnu 0177) ... and how long a swap holds iOS back at most */
+ #define SWEET_FB_QUEUE_PATIENCE_MS      250             /* ... and how long one is waited for before it is shown anyway */
+ #define SWEET_FB_LAYERS                 4
+ #define SWEET_FB_NOTIFY_TYPES           8
+@@ -250,6 +251,14 @@
+ 		bool     counted;
+ 	}             fQueue[SWEET_FB_QUEUE];
+ 	uint32_t      fQueued;
++	/*
++	 * (xnu 0177) CoreAnimation draws into two surfaces in turn and takes the older one back as soon as its swap returns:
++	 * a swap returns only once every older one has been copied (or left out), so nothing is drawn into it before that.
++	 */
++	bool          fCopying;                 /* a swap taken from the queue is being copied */
++	uint32_t      fStatHeld;                /* swaps held back, how long the longest, and those let go unfinished */
++	uint32_t      fStatHeldOut;
++	uint64_t      fStatHeldMost;
+ 	bool          fPushSurfaces;            /* the frame presented now was the GPU's: nothing stale of it in the caches */
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+@@ -670,6 +679,16 @@
+ 		    (uint64_t)shown * 10000 / span % 10, fb->fStatBusy, copy / NSEC_PER_MSEC, copy % NSEC_PER_MSEC / 100000,
+ 		    most / NSEC_PER_MSEC, most % NSEC_PER_MSEC / 100000, fb->fStatTicks, fb->fStatSkipped,
+ 		    lateMost / NSEC_PER_MSEC, lateMost % NSEC_PER_MSEC / 100000);
++		if (fb->fStatHeld != 0) {
++			/* (xnu 0177) */
++			uint64_t held = 0;
++
++			absolutetime_to_nanoseconds(fb->fStatHeldMost, &held);
++			IOLog("SWEET FB: %u swaps held until the frame before was copied, %llu.%llu ms at most, %u let go after %u ms\n",
++			    fb->fStatHeld, held / NSEC_PER_MSEC, held % NSEC_PER_MSEC / 100000, fb->fStatHeldOut, SWEET_FB_HOLD_MS);
++			fb->fStatHeld = fb->fStatHeldOut = 0;
++			fb->fStatHeldMost = 0;
++		}
+ 		if (fb->fFlipCount != 0) {
+ 			/* (xnu 0156) */
+ 			IOLog("SWEET FB: %u page flips, %u of them frames the GPU scaled (%u frames waited for the last flip to be taken)\n",
+@@ -780,6 +799,7 @@
+ 			fQueued -= pick;
+ 			memmove(&fQueue[0], &fQueue[pick], fQueued * sizeof(fQueue[0]));
+ 			fDirty = fQueued != 0;          /* the next vsync looks at the rest */
++			fCopying = true;                /* (xnu 0177) */
+ 		} else {
+ 			memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
+ 			fDirty = false;
+@@ -869,6 +889,8 @@
+ 			IODelay(500);   /* (xnu 0153; XNU blocks the thread, not spins, for this long) the GPU's frame looked at again after 0.5 ms (was 2: a late frame missed its vsync) */
+ 		}
+ 		IOLockLock(fLock);
++		fCopying = false;               /* (xnu 0177) its surface is iOS's again */
++		IOLockWakeup(fLock, &fCopying, false);
+ 		if (shown) {
+ 			fStatShown++;
+ 			fStatCopy += spent;
+@@ -1139,6 +1161,26 @@
+ 	fQueued++;
+ 	fDirty = true;
+ 	fStatSwaps++;                   /* (xnu 0148) */
++	/* (xnu 0177) until no older swap waits for the GPU or is being copied; not while the display is off (nothing is copied) */
++	uint64_t since = mach_absolute_time(), deadline = 0;
++	bool held = false;
++
++	clock_interval_to_deadline(SWEET_FB_HOLD_MS, NSEC_PER_MSEC, &deadline);
++	while (!fPowerOff && (fCopying || fQueued > 1)) {
++		held = true;
++		if (IOLockSleepDeadline(fLock, &fCopying, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++			fStatHeldOut++;
++			break;
++		}
++	}
++	if (held) {
++		uint64_t spent = mach_absolute_time() - since;
++
++		fStatHeld++;
++		if (spent > fStatHeldMost) {
++			fStatHeldMost = spent;
++		}
++	}
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);

@@ -1,0 +1,41 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1984,8 +1984,9 @@
+ 		uint16_t vlvl;
+ 	} gpu_levels[] = {
+ 		{ 0, 0 }, { 305000, 64 }, { 400000, 128 }, { 441600, 144 }, { 490000, 192 }, { 525000, 224 }, { 587000, 256 },
++		{ 670000, 320 },        /* (xnu 0183) only for the chips fused for it, see below */
+ 	};
+-	const unsigned ngpu = sizeof(gpu_levels) / sizeof(gpu_levels[0]);
++	unsigned ngpu = sizeof(gpu_levels) / sizeof(gpu_levels[0]);
+ 	static uint32_t perf[HFI_PERF_WORDS], bw[HFI_BW_WORDS];
+ 	uint16_t gfx_lvl[16], cx_lvl[16], mx_lvl[16];
+ 	unsigned ngfx = 0, ncx = 0, nmx = 0;
+@@ -2027,6 +2028,16 @@
+ 		printf("SWEET GPU: step 15: the database lacks a rail\n");
+ 		goto collapse;
+ 	}
++	/*
++	 * (xnu 0183) The chip's GPU class (kona.dtsi gpu_speed_bin: qfprom 0x780000 + 0x419b, bits 7:5). kona-v2-gpu.dtsi has
++	 * 670 MHz (rail NOM_L1, 320) for the classes 1, 2 and 4, not for 0 and 3. Read only.
++	 */
++	vm_offset_t fuses = ml_io_map(0x00784000u, 0x1000);
++	unsigned bin = fuses ? *(volatile uint32_t *)(fuses + 0x198u) >> 29 : 0;
++	bool fast = (bin == 1 || bin == 2 || bin == 4) && gpu_rail_vote(320, gfx_lvl, ngfx, mx_lvl, nmx, &perf[3]);
++	if (!fast)
++		ngpu--;
++	printf("SWEET GPU: step 15: the chip's GPU class is %u: up to %u MHz\n", bin, gpu_levels[ngpu - 1].khz / 1000);
+ 	perf[1] = ngpu;
+ 	perf[2] = 2;
+ 	for (unsigned i = 0; i < ngpu; ++i) {
+@@ -2089,7 +2100,9 @@
+ 	/* ---- step 17: a GPU speed, the 3D core powered ---- */
+ 	unsigned level = 1;
+ 	(void)PE_parse_boot_argn("sweetgpulevel", &level, sizeof(level));
+-	if (level < 1 || level >= ngpu)
++	if (level >= ngpu)
++		level = ngpu - 1;       /* (xnu 0183) the chip's fastest */
++	if (level < 1)
+ 		level = 1;
+ 	uint32_t perf_vote[4] = { 0, 1, level, 0 };     /* blocking, speed index, bus index 0 */
+ 	printf("SWEET GPU: step 17: ask for %u MHz (level %u), then for the 3D core's power\n",

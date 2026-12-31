@@ -1,0 +1,229 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -133,6 +133,7 @@
+ /* (xnu 0179) the panel's beam and its real rate */
+ extern "C" bool sweet_beam_init(uint32_t *lines, uint32_t *first, uint32_t *mhz);
+ extern "C" uint32_t sweet_beam_line(void);
++extern "C" bool sweet_panel_144(uint64_t fb_phys, uintptr_t fb, uint64_t bytes);       /* (xnu 0180) */
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -591,6 +592,10 @@
+ 	}
+ 	/* (xnu 0179) above 60 Hz: the ticks at the panel's own rate, in step with its beam */
+ 	uint32_t beamFirst = 0, mhz = 0;
++	if (hz > 120 && fWidth == 1800 && fHeight == 2880) {
++		/* (xnu 0180) the Pad 6's panel at 144 Hz; if that fails it stays at 120 and the ticks follow it */
++		(void)sweet_panel_144(fPhys, fPixels, (uint64_t)fRowBytes * fHeight);
++	}
+ 	if (hz > 60 && sweet_beam_init(&fBeamLines, &beamFirst, &mhz) && mhz > 70000 && mhz < 150000) {
+ 		hz = (mhz + 500) / 1000;
+ 		vsync_us = 1000000000u / mhz;
+--- a/bsd/dev/sweet_display.c
++++ b/bsd/dev/sweet_display.c
+@@ -45,6 +45,7 @@
+ uint32_t sweet_flip_frame_count(void);
+ bool sweet_beam_init(uint32_t *lines, uint32_t *first, uint32_t *mhz);
+ uint32_t sweet_beam_line(void);
++bool sweet_panel_144(uint64_t fb_phys, uintptr_t fb, uint64_t bytes);
+ 
+ static inline uint32_t
+ rd(vm_offset_t address)
+@@ -348,4 +349,197 @@
+ 	    *mhz / 1000, *mhz % 1000);
+ 	return true;
+ }
++
++/*
++ * (xnu 0180) Xiaomi Pad 6: the panel from 120 to 144 Hz, as the vendor does it (dsi-panel-m82-42-02-0b-video.dtsi and
++ * -36-02-0a: dfps list 120 144 90 60; the clocks stay, only the horizontal front porch goes from 100 to 26 clocks a link:
++ * 448 -> 374 clocks a line, 3122 lines; the panel's own setting with "dispparam-pen-144hz": page 0x10, b3 = 00, b2 = 00;
++ * at 120 Hz 40, 91). Nothing is stored: the next start has the bootloader's 120 Hz again.
++ * Everything is checked first; if the panel does not then run at 144 Hz without underruns, 120 Hz is put back.
++ */
++#define DSI0_PHYS               0x0ae94000UL
++#define DSI1_PHYS               0x0ae96000UL
++#define DSI_CTRL                0x004
++#define DSI_VIDEO_MODE_TOTAL    0x02c   /* (lines - 1) << 16 | (clocks - 1) */
++#define DSI_DMA_CTRL            0x03c
++#define DSI_DMA_CMD_OFFSET      0x048
++#define DSI_DMA_CMD_LENGTH      0x04c
++#define DSI_DMA_FIFO_CTRL       0x050
++#define DSI_TRIG_CTRL           0x084
++#define DSI_DMA_SW_TRIGGER      0x090
++#define DSI_DMA_SCHEDULE_CTRL   0x100
++#define DSI_INT_CTRL            0x110
++#define DSI_TIMING_FLUSH        0x1e4
++#define DSI_TIMING_DB_MODE      0x1e8
++#define INTF2_PHYS              0x0ae6c000UL
++#define INTF_VSYNC_PULSE_F0     0x014
++#define INTF_DISPLAY_V_END_F0   0x024
++#define INTF_DISPLAY_HCTL       0x03c
++#define INTF_PROG_FETCH_START   0x170
++#define CTL_INTF_FLUSH          0x110
++#define CTL_FLUSH_INTF          (1u << 31)
++#define MDP_TOP_INTR_STATUS     0x01014 /* from MDP_PHYS */
++#define MDP_TOP_INTR_CLEAR      0x01018
++#define UNDERRUNS               (1u << 26 | 1u << 28)   /* INTF_1, INTF_2 */
++#define PIPA_LINES              3122u
++#define PIPA_CLOCKS_120         448u
++#define PIPA_CLOCKS_144         374u
++
++static vm_offset_t pipa_dsi[2], pipa_intf[2], pipa_mdp;
++
++/* one command to one link, sent by the controller in the gap between two pictures; the 8 bytes lie at `phys` */
++static bool
++pipa_command(vm_offset_t dsi, uint64_t phys, volatile uint32_t *at, uint8_t reg, uint8_t value)
++{
++	uint32_t ctrl = rd(dsi + DSI_CTRL), dma = rd(dsi + DSI_DMA_CTRL), trig = rd(dsi + DSI_TRIG_CTRL);
++	uint32_t sched = rd(dsi + DSI_DMA_SCHEDULE_CTRL);
++	bool done = false;
++
++	/* a DCS long write of two bytes, the only packet: count 2, type 0x39, last and long; padded with ff */
++	at[0] = 0xc0390002u;
++	at[1] = 0xffff0000u | (uint32_t)value << 8 | reg;
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(dsi + DSI_INT_CTRL, rd(dsi + DSI_INT_CTRL) | 1);     /* an old "done" cleared */
++	wr(dsi + DSI_CTRL, ctrl | 1u << 2 | 1u);                /* the command engine too */
++	/* memory, embedded header, low power; not both links at once */
++	wr(dsi + DSI_DMA_CTRL, (dma & ~(1u << 31 | 1u << 30 | 1u << 29 | 1u << 24)) | 1u << 28 | 1u << 26);
++	wr(dsi + DSI_DMA_FIFO_CTRL, rd(dsi + DSI_DMA_FIFO_CTRL) | 1u << 20 | 1u << 16);
++	wr(dsi + DSI_TRIG_CTRL, (trig & ~7u) | 4u);             /* sent when software says so ... */
++	wr(dsi + DSI_DMA_SCHEDULE_CTRL, (sched & ~0xffffu) | 1u << 28 | (beam_first + 2880 + 1));      /* ... after the picture */
++	wr(dsi + DSI_DMA_CMD_OFFSET, (uint32_t)phys);
++	wr(dsi + DSI_DMA_CMD_LENGTH, 8);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(dsi + DSI_DMA_SW_TRIGGER, 1);
++	for (int i = 0; i < 60 && !done; i++) {
++		delay_for_interval(1, NSEC_PER_MSEC);
++		done = (rd(dsi + DSI_INT_CTRL) & 1) != 0;
++	}
++	wr(dsi + DSI_INT_CTRL, rd(dsi + DSI_INT_CTRL) | 1);
++	wr(dsi + DSI_DMA_SCHEDULE_CTRL, sched);
++	wr(dsi + DSI_TRIG_CTRL, trig);
++	wr(dsi + DSI_DMA_CTRL, dma);
++	wr(dsi + DSI_CTRL, ctrl);
++	return done;
++}
++
++static bool
++pipa_commands(uint64_t phys, volatile uint32_t *at, uint8_t b3, uint8_t b2)
++{
++	const uint8_t list[4][2] = { { 0xff, 0x10 }, { 0xfb, 0x01 }, { 0xb3, b3 }, { 0xb2, b2 } };
++	uint32_t keep0 = at[0], keep1 = at[1];
++	bool ok = true;
++
++	for (int c = 0; c < 4 && ok; c++) {
++		for (int d = 0; d < 2 && ok; d++) {
++			ok = pipa_command(pipa_dsi[d], phys, at, list[c][0], list[c][1]);
++			if (!ok) {
++				printf("SWEET PANEL: command %02x to link %d was not sent (int %#x, status %#x)\n", list[c][0], d,
++				    rd(pipa_dsi[d] + DSI_INT_CTRL), rd(pipa_dsi[d] + 0x008));
++			}
++		}
++	}
++	at[0] = keep0;
++	at[1] = keep1;
++	return ok;
++}
++
++/* the same number of lines, each of `now` clocks instead of `was`; taken by the hardware at the next frame */
++static void
++pipa_line_clocks(uint32_t was, uint32_t now)
++{
++	uint32_t line, frame;
++	uint64_t when;
++
++	(void)beam_sample(&line, &frame, &when);        /* all of it within one frame */
++	for (int i = 0; i < 2; i++) {
++		wr(pipa_dsi[i] + DSI_TIMING_DB_MODE, 1);
++		wr(pipa_dsi[i] + DSI_VIDEO_MODE_TOTAL, (rd(pipa_dsi[i] + DSI_VIDEO_MODE_TOTAL) & 0xffff0000u) | (now - 1));
++		wr(pipa_dsi[i] + DSI_TIMING_FLUSH, 1);
++	}
++	for (int i = 0; i < 2; i++) {
++		vm_offset_t f = pipa_intf[i];
++		uint32_t pulse = rd(f + INTF_VSYNC_PULSE_F0), start = rd(f + INTF_DISPLAY_V_START_F0);
++		uint32_t end = rd(f + INTF_DISPLAY_V_END_F0) + 1, fetch = rd(f + INTF_PROG_FETCH_START);
++
++		wr(f + INTF_HSYNC_CTL, now << 16 | (rd(f + INTF_HSYNC_CTL) & 0xffff));
++		wr(f + INTF_VSYNC_PERIOD_F0, PIPA_LINES * now);
++		wr(f + INTF_VSYNC_PULSE_F0, pulse / was * now);
++		wr(f + INTF_DISPLAY_V_START_F0, start / was * now + start % was);
++		wr(f + INTF_DISPLAY_V_END_F0, end / was * now + end % was - 1);
++		if (fetch != 0) {
++			wr(f + INTF_PROG_FETCH_START, (fetch - 1) / was * now + (fetch - 1) % was + 1);
++		}
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	for (int n = 0; n < CTL_COUNT; n++) {
++		uint32_t active = rd(ctl_base[n] + CTL_INTF_ACTIVE) & (1u << 1 | 1u << 2);
++
++		if (active != 0) {
++			wr(ctl_base[n] + CTL_INTF_FLUSH, active);
++			wr(ctl_base[n] + CTL_FLUSH, CTL_FLUSH_INTF);
++		}
++	}
++	delay_for_interval(30, NSEC_PER_MSEC);
++	for (int i = 0; i < 2; i++) {
++		wr(pipa_dsi[i] + DSI_TIMING_DB_MODE, 0);
++	}
++}
++
++/* Thread context, about half a second; `fb`: the framebuffer's mapping (its last two pixels carry the commands) */
++bool
++sweet_panel_144(uint64_t fb_phys, uintptr_t fb, uint64_t bytes)
++{
++	const uint64_t offset = bytes - 8;
++	uint32_t lines, first, mhz = 0, before, after;
++	vm_offset_t clock = ml_io_map(0x0af020c8UL, 8);         /* disp_cc_mdss_mdp_clk_src, read only */
++
++	pipa_dsi[0] = ml_io_map(DSI0_PHYS, 0x400);
++	pipa_dsi[1] = ml_io_map(DSI1_PHYS, 0x400);
++	pipa_intf[0] = ml_io_map(INTF_PHYS, INTF_SIZE);
++	pipa_intf[1] = ml_io_map(INTF2_PHYS, INTF_SIZE);
++	pipa_mdp = ml_io_map(MDP_PHYS + 0x1000, 0x100);
++	if (!pipa_dsi[0] || !pipa_dsi[1] || !pipa_intf[0] || !pipa_intf[1] || !pipa_mdp || fb == 0 || bytes < 4096 ||
++	    (fb_phys + bytes) >> 32 != 0 || (offset & 7) != 0) {
++		return false;
++	}
++	for (int i = 0; i < 2; i++) {
++		uint32_t total = rd(pipa_dsi[i] + DSI_VIDEO_MODE_TOTAL), h = rd(pipa_intf[i] + INTF_HSYNC_CTL) >> 16;
++		uint32_t v = rd(pipa_intf[i] + INTF_VSYNC_PERIOD_F0), hctl = rd(pipa_intf[i] + INTF_DISPLAY_HCTL);
++
++		printf("SWEET PANEL: link %d: DSI total %#x, INTF line %u, frame %u, picture %#x, fetch %u, DSI ctrl %#x dma %#x trig "
++		    "%#x sched %#x\n", i, total, h, v, hctl, rd(pipa_intf[i] + INTF_PROG_FETCH_START), rd(pipa_dsi[i] + DSI_CTRL),
++		    rd(pipa_dsi[i] + DSI_DMA_CTRL), rd(pipa_dsi[i] + DSI_TRIG_CTRL), rd(pipa_dsi[i] + DSI_DMA_SCHEDULE_CTRL));
++		if (total != ((PIPA_LINES - 1) << 16 | (PIPA_CLOCKS_120 - 1)) || h != PIPA_CLOCKS_120 ||
++		    v != PIPA_LINES * PIPA_CLOCKS_120 || (hctl >> 16) + 1 >= PIPA_CLOCKS_144) {
++			printf("SWEET PANEL: not the Pad 6's 120 Hz timing: left as it is\n");
++			return false;
++		}
++	}
++	if (!sweet_beam_init(&lines, &first, &mhz) || mhz < 118000 || mhz > 122000) {
++		return false;
++	}
++	find_ctl();
++	wr(pipa_mdp + MDP_TOP_INTR_CLEAR - 0x1000, UNDERRUNS);
++	delay_for_interval(50, NSEC_PER_MSEC);
++	before = rd(pipa_mdp + MDP_TOP_INTR_STATUS - 0x1000) & UNDERRUNS;
++	printf("SWEET PANEL: at 120 Hz: underruns %#x, display clock %#x %#x\n", before, clock ? rd(clock) : 0,
++	    clock ? rd(clock + 4) : 0);
++	if (!pipa_commands(fb_phys + offset, (volatile uint32_t *)(fb + offset), 0x00, 0x00)) {
++		(void)pipa_commands(fb_phys + offset, (volatile uint32_t *)(fb + offset), 0x40, 0x91);
++		return false;
++	}
++	pipa_line_clocks(PIPA_CLOCKS_120, PIPA_CLOCKS_144);
++	wr(pipa_mdp + MDP_TOP_INTR_CLEAR - 0x1000, UNDERRUNS);
++	mhz = 0;
++	bool moving = sweet_beam_init(&lines, &first, &mhz);
++	after = rd(pipa_mdp + MDP_TOP_INTR_STATUS - 0x1000) & UNDERRUNS;
++	if (moving && mhz > 142000 && mhz < 146000 && (after & ~before) == 0) {
++		printf("SWEET PANEL: THE PANEL RUNS AT 144 Hz (underruns %#x)\n", after);
++		return true;
++	}
++	printf("SWEET PANEL: 144 Hz did not work (%u.%03u Hz, underruns %#x): back to 120 Hz\n", mhz / 1000, mhz % 1000, after);
++	pipa_line_clocks(PIPA_CLOCKS_144, PIPA_CLOCKS_120);
++	(void)pipa_commands(fb_phys + offset, (volatile uint32_t *)(fb + offset), 0x40, 0x91);
++	return false;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */

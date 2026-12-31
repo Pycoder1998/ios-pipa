@@ -141,6 +141,35 @@ jobs:
           cat ath11k-build/out/kernel-calls.txt | tr '\n' ' '; echo
           echo "SWEET_OBJECTS=$PWD/ath11k-build/out/ath11k.o" >> "$GITHUB_ENV"
 
+      # Most files do not change from one patch to the next: their objects come from the last green run's cache.
+      # Only the kernel's own compile goes through ccache; a miss, or no cache at all, just compiles as before.
+      - name: Compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ccache-store
+          key: ccache-${{ matrix.os }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.os }}-
+
+      - name: ccache for the kernel's compiler
+        run: |
+          v=4.14.4
+          curl -sSfL --retry 4 -o ccache.tgz "https://github.com/ccache/ccache/releases/download/v$v/ccache-$v-darwin.tar.gz"
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  ccache.tgz" | shasum -a 256 -c -
+          mkdir -p ccache-bin ccache-store
+          tar xzf ccache.tgz -C ccache-bin --strip-components 1
+          "$PWD/ccache-bin/ccache" --version | head -1
+          # one file each: mig and the makefiles call $(CC) as a single path
+          for t in clang clang++; do
+            printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$PWD/ccache-bin/ccache" "$(xcrun -sdk macosx -find $t)" > "ccache-bin/sweet-$t"
+            chmod +x "ccache-bin/sweet-$t"
+          done
+          sed -i '' "s#make install -j8 VERBOSE=YES#make install -j8 CC=$PWD/ccache-bin/sweet-clang CXX=$PWD/ccache-bin/sweet-clang++ VERBOSE=YES#" dxb/build.sh
+          grep -c 'CC=.*/sweet-clang CXX=.*/sweet-clang++' dxb/build.sh
+          {
+            echo "CCACHE_DIR=$PWD/ccache-store"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_COMPILERCHECK=content"
+          } >> "$GITHUB_ENV"
       - name: Build
         working-directory: dxb
         env:
@@ -150,6 +179,9 @@ jobs:
           set -o pipefail
           bash build.sh 2>&1 | tee ../build.log
 
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache-bin/ccache --show-stats || true
       # The full log is too long to read the errors from its tail: repeat them at the end.
       - name: Compile errors
         if: failure()

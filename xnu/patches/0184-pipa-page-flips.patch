@@ -1,0 +1,214 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -554,7 +554,7 @@
+ 	fFlipPending = -1;
+ 	fFlipCount = fPixels != 0 ? sweet_flip_init(fPhys, fRowBytes, fHeight, &fFlipStride, fFlipPA, fFlipVA) : 0;
+ 	/* (xnu 0159) the frames as surfaces the GPU can draw into */
+-	int scanOn = 1;
++	int scanOn = fFit ? 1 : 0;      /* (xnu 0184) nothing to scale: the processor's copy, the GPU has enough to do */
+ 	PE_parse_boot_argn("sweetscan", &scanOn, sizeof(scanOn));
+ 	fScanReady = fFlipCount == 3 && scanOn != 0;
+ 	for (int f = 0; f < 3 && fScanReady; f++) {
+@@ -908,7 +908,23 @@
+ 		 * to be (the last flip settled first: at most a refresh); else the scanned one, as before.
+ 		 */
+ 		int target = -1, gpuFrame = -1;
+-		if (fFlipCount == 3 && coversDisplay(rec)) {
++		bool early = false;             /* (xnu 0184) copied first, the last flip waited for afterwards */
++		uint64_t copied = 0;
++		if (fFlipCount == 3 && !fScanReady && coversDisplay(rec)) {
++			/*
++			 * (xnu 0184) of the three frames one is scanned, one perhaps waits for the panel's next refresh, one is
++			 * free: copied into that at once, so that iOS has its surface back and draws the next picture meanwhile
++			 */
++			IOLockLock(fLock);
++			settleFlip();
++			for (int f = 0; f < 3 && target < 0; f++) {
++				if (f != fFlipFront && f != fFlipPending) {
++					target = f;
++				}
++			}
++			IOLockUnlock(fLock);
++			early = target >= 0;
++		} else if (fFlipCount == 3 && coversDisplay(rec)) {
+ 			/* (xnu 0159) a frame the GPU has already scaled this swap's picture into: its only layer is that surface */
+ 			uint32_t mask = get32(rec, 0x104), layer0 = (mask & 1u) ? get32(rec, 0x54) : 0, newest = 0;
+ 			bool only0 = layer0 != 0;
+@@ -962,6 +978,21 @@
+ 				began = waitForBeam();          /* (xnu 0179) not while the beam would show half of it */
+ 			}
+ 			shown = present(rec);
++			copied = mach_absolute_time();
++		}
++		if (early && shown) {
++			__asm__ volatile ("dsb sy" : : : "memory");     /* the last of the write-combined lines too */
++			IOLockLock(fLock);
++			fCopying = false;               /* the swap's surface is iOS's again */
++			IOLockWakeup(fLock, &fCopying, false);
++			settleFlip();
++			for (uint32_t us = 0; fFlipPending >= 0 && us < 50000; us += 200) {
++				IOLockUnlock(fLock);
++				IODelay(200);
++				IOLockLock(fLock);
++				settleFlip();
++			}
++			IOLockUnlock(fLock);
+ 		}
+ 		int flipTo = gpuFrame >= 0 ? gpuFrame : target;
+ 		if (flipTo >= 0) {
+@@ -984,7 +1015,7 @@
+ 			}
+ 			IOLockUnlock(fLock);
+ 		}
+-		uint64_t spent = mach_absolute_time() - began;
++		uint64_t spent = (copied != 0 ? copied : mach_absolute_time()) - began;
+ 		if (!shown) {
+ 			IODelay(500);   /* (xnu 0153; XNU blocks the thread, not spins, for this long) the GPU's frame looked at again after 0.5 ms (was 2: a late frame missed its vsync) */
+ 		}
+@@ -1261,6 +1292,11 @@
+ 	fQueued++;
+ 	fDirty = true;
+ 	fStatSwaps++;                   /* (xnu 0148) */
++	if (fFlipCount == 3 && !fScanReady && !fPowerOff) {
++		/* (xnu 0184) copied into a hidden frame: as soon as the GPU is done, not at the next tick only */
++		fPresentWanted = true;
++		IOLockWakeup(fLock, &fPresentWanted, true);
++	}
+ 	/* (xnu 0177) until no older swap waits for the GPU or is being copied; not while the display is off (nothing is copied) */
+ 	uint64_t since = mach_absolute_time(), deadline = 0;
+ 	bool held = false;
+--- a/bsd/dev/sweet_display.c
++++ b/bsd/dev/sweet_display.c
+@@ -99,9 +99,18 @@
+ 
+ #define DISPLAY_RESERVED_PHYS   0x9c000000ull
+ #define DISPLAY_RESERVED_SIZE   0x2300000ull    /* cont_splash_region (hakios: the UEFI's 0x2400000) */
++/*
++ * (xnu 0184) The Pad 6's frames (20.8 MB) do not fit there three times: the two more are at 3 GB, in the lower bank of the
++ * RAM, which the kernel does not have with mkadt.py --highmem; the radio's part of it is 0xa0000000-0xb0000000
++ * (xnu 0126), the firmware's ends at 0x9e400000 (kona.dtsi). Its panel is fed by two pipes, VIG0 the left half and VIG1
++ * the right one, both with the framebuffer's address: both are flipped by the same flush.
++ */
++#define FRAMES_PHYS             0xc0000000ull
++#define SSPP_MAX                2
+ 
+ static vm_offset_t mdp, intf, ctl_base[CTL_COUNT];
+ static int ctl_driving = -1, sspp_found = -1;
++static int sspp_used[SSPP_MAX], sspp_n;
+ static uint32_t flip_bit;
+ static uint32_t pipe_stride;            /* (0159) the stride the pipe has now */
+ static bool ready;
+@@ -191,48 +200,78 @@
+ 		return 0;
+ 	}
+ 	bytes = ((uint64_t)gpu_stride * height + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
++	uint64_t more = fb_phys + bytes;                /* the two frames besides the boot framebuffer */
+ 	if (3 * bytes > DISPLAY_RESERVED_SIZE) {
+-		printf("SWEET FLIP: three frames of %llu bytes do not fit the display's reservation: no flips\n", bytes);
+-		return 0;
++		extern unsigned long gPhysBase;
++
++		if (bytes > DISPLAY_RESERVED_SIZE || gPhysBase < (1ull << 32)) {
++			printf("SWEET FLIP: no place for three frames of %llu bytes: no flips\n", bytes);
++			return 0;
++		}
++		more = FRAMES_PHYS;
+ 	}
+ 	find_ctl();
+ 	mdp = ml_io_map_unmappable(MDP_PHYS, MDP_SIZE, VM_WIMG_IO);
+ 	intf = ml_io_map(INTF_PHYS, INTF_SIZE);
+ 	for (int i = 0; mdp != 0 && i < SSPP_COUNT; i++) {
+ 		if (rd(mdp + sspp_table[i].offset + SSPP_SRC0_ADDR) == (uint32_t)fb_phys) {
+-			sspp_found = i;
+-			break;
++			if (sspp_found < 0) {
++				sspp_found = i;
++			}
++			if (sspp_n == SSPP_MAX) {
++				printf("SWEET FLIP: more than %d pipes on the framebuffer: no flips\n", SSPP_MAX);
++				return 0;
++			}
++			sspp_used[sspp_n++] = i;
+ 		}
+ 	}
+ 	if (ctl_driving < 0 || sspp_found < 0) {
+ 		printf("SWEET FLIP: no %s: no flips\n", ctl_driving < 0 ? "CTL driving INTF_1" : "source pipe on the framebuffer");
+ 		return 0;
+ 	}
+-	if ((rd(mdp + sspp_table[sspp_found].offset + SSPP_SRC_YSTRIDE0) & 0xffff) != stride) {
+-		printf("SWEET FLIP: %s's stride is %u, not %u: no flips\n", sspp_table[sspp_found].name,
+-		    rd(mdp + sspp_table[sspp_found].offset + SSPP_SRC_YSTRIDE0) & 0xffff, stride);
+-		return 0;
++	for (int i = 0; i < sspp_n; i++) {
++		uint32_t has = rd(mdp + sspp_table[sspp_used[i]].offset + SSPP_SRC_YSTRIDE0) & 0xffff;
++
++		if (has != stride) {
++			printf("SWEET FLIP: %s's stride is %u, not %u: no flips\n", sspp_table[sspp_used[i]].name, has, stride);
++			return 0;
++		}
+ 	}
+ 	if (smmu_blocks()) {
+ 		printf("SWEET FLIP: the display's SMMU stream translates: no flips\n");
+ 		return 0;
+ 	}
+-	flip_bit = 1u << sspp_table[sspp_found].flush_bit;
++	flip_bit = 0;
++	for (int i = 0; i < sspp_n; i++) {
++		flip_bit |= 1u << sspp_table[sspp_used[i]].flush_bit;
++	}
+ 	pipe_stride = stride;
+ 	*frame_stride = gpu_stride;
+ 	for (int i = 0; i < 3; i++) {
+-		pa[i] = fb_phys + (uint64_t)i * bytes;
++		pa[i] = i == 0 ? fb_phys : more + (uint64_t)(i - 1) * bytes;
+ 		va[i] = ml_io_map_unmappable((vm_offset_t)pa[i], (vm_size_t)bytes, VM_WIMG_WCOMB);
+ 		if (va[i] == 0) {
+ 			printf("SWEET FLIP: frame %d at %#llx cannot be mapped: no flips\n", i, pa[i]);
+ 			return 0;
+ 		}
++		if (i != 0) {
++			/* (0184) memory indeed: the first and the last word of the frame keep what is written */
++			volatile uint32_t *a = (volatile uint32_t *)va[i], *z = (volatile uint32_t *)(va[i] + bytes - 4);
++
++			*a = 0x5a17f11bu + (uint32_t)i;
++			*z = 0xa5e80ee4u - (uint32_t)i;
++			__asm__ volatile ("dsb sy" : : : "memory");
++			if (*a != 0x5a17f11bu + (uint32_t)i || *z != 0xa5e80ee4u - (uint32_t)i) {
++				printf("SWEET FLIP: no memory at %#llx: no flips\n", pa[i]);
++				return 0;
++			}
++		}
+ 		/* (not filled: the framebuffer flips to a frame only after a whole picture was drawn into it; frame 0, the boot
+ 		 * framebuffer, keeps what the panel shows until then) */
+ 	}
+ 	ready = true;
+-	printf("SWEET FLIP: %s on %#llx flipped by ctl_%d (flush bit %u); frames at %#llx, %#llx, %#llx (%llu bytes each, rows "
+-	    "of %u)\n", sspp_table[sspp_found].name, fb_phys, ctl_driving, sspp_table[sspp_found].flush_bit, pa[0], pa[1], pa[2],
++	printf("SWEET FLIP: %d pipe(s), %s first, on %#llx flipped by ctl_%d (flush bits %#x); frames at %#llx, %#llx, %#llx (%llu bytes each, rows "
++	    "of %u)\n", sspp_n, sspp_table[sspp_found].name, fb_phys, ctl_driving, flip_bit, pa[0], pa[1], pa[2],
+ 	    bytes, gpu_stride);
+ 	return 3;
+ }
+@@ -246,13 +285,15 @@
+ 	if (!ready || phys >= (1ull << 32) || (phys & 0xff) != 0 || stride == 0 || stride > 0xffff) {
+ 		return false;
+ 	}
+-	b = mdp + sspp_table[sspp_found].offset;
+-	if (stride != pipe_stride) {
+-		/* (0159) taken with the address at the same frame start (dpu_hw_sspp_setup_sourceaddress / _setup_rects) */
+-		wr(b + SSPP_SRC_YSTRIDE0, (rd(b + SSPP_SRC_YSTRIDE0) & 0xffff0000u) | stride);
+-		pipe_stride = stride;
+-	}
+-	wr(b + SSPP_SRC0_ADDR, (uint32_t)phys);
++	for (int i = 0; i < sspp_n; i++) {
++		b = mdp + sspp_table[sspp_used[i]].offset;
++		if (stride != pipe_stride) {
++			/* (0159) taken with the address at the same frame start (dpu_hw_sspp_setup_sourceaddress / _setup_rects) */
++			wr(b + SSPP_SRC_YSTRIDE0, (rd(b + SSPP_SRC_YSTRIDE0) & 0xffff0000u) | stride);
++		}
++		wr(b + SSPP_SRC0_ADDR, (uint32_t)phys);
++	}
++	pipe_stride = stride;
+ 	__asm__ volatile ("dsb sy" : : : "memory");
+ 	wr(ctl_base[ctl_driving] + CTL_FLUSH, flip_bit);        /* last */
+ 	return true;

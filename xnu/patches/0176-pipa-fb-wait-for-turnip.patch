@@ -1,0 +1,174 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -117,6 +117,9 @@
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" bool sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size);     /* SweetGPU.cpp */
++extern "C" uint32_t sweet_gpu_v2_last(void);                                            /* (xnu 0176) SweetGPU.cpp */
++extern "C" bool sweet_gpu_v2_done(uint32_t fence);
++extern "C" void sweet_gpu_to_memory(void *start, uint64_t size);                        /* bsd/dev/sweet_gpu.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" bool apollo_backlight_fade(bool on, bool wait);      /* bsd/dev/sweet_backlight.c (xnu 0151) */
+ extern "C" void apollo_backlight_brightness(uint32_t value, uint32_t ms);       /* (xnu 0154) */
+@@ -157,6 +160,8 @@
+ };
+ 
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
++#define SWEET_FB_QUEUE                  8               /* (xnu 0176) swaps kept while the GPU draws them */
++#define SWEET_FB_QUEUE_PATIENCE_MS      250             /* ... and how long one is waited for before it is shown anyway */
+ #define SWEET_FB_LAYERS                 4
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+@@ -234,6 +239,18 @@
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
++	/*
++	 * (xnu 0176) the swaps not yet shown, oldest first, each with the GPU's last submission before it: shown once that
++	 * is done. Without this the panel got frames Turnip was still drawing (flicker while anything moved).
++	 */
++	struct queued_swap {
++		uint8_t  rec[SWEET_FB_SWAP_REC_SIZE];
++		uint32_t fence;
++		uint64_t since;
++		bool     counted;
++	}             fQueue[SWEET_FB_QUEUE];
++	uint32_t      fQueued;
++	bool          fPushSurfaces;            /* the frame presented now was the GPU's: nothing stale of it in the caches */
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* while off: 0 the panel still shows the last frame, 1 to be blacked out, 2 black (0149) */
+@@ -733,8 +750,40 @@
+ 			}
+ 			continue;
+ 		}
+-		memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
+-		fDirty = false;
++		fPushSurfaces = false;
++		if (fQueued != 0) {
++			/* (xnu 0176) the newest swap the GPU has finished; older ones are left out */
++			uint32_t pick = fQueued;
++
++			while (pick > 0 && !sweet_gpu_v2_done(fQueue[pick - 1].fence)) {
++				pick--;
++			}
++			if (pick == 0) {
++				uint64_t waited = 0;
++
++				absolutetime_to_nanoseconds(mach_absolute_time() - fQueue[0].since, &waited);
++				if (waited < SWEET_FB_QUEUE_PATIENCE_MS * NSEC_PER_MSEC) {
++					if (!fQueue[0].counted) {
++						fQueue[0].counted = true;
++						fStatBusy++;
++					}
++					fPresentWanted = true;
++					IOLockUnlock(fLock);
++					IODelay(500);   /* (blocks the thread for this long, does not spin: 0153) */
++					IOLockLock(fLock);
++					continue;
++				}
++				pick = 1;
++			}
++			memcpy(rec, fQueue[pick - 1].rec, SWEET_FB_SWAP_REC_SIZE);
++			fPushSurfaces = fQueue[pick - 1].fence != 0;
++			fQueued -= pick;
++			memmove(&fQueue[0], &fQueue[pick], fQueued * sizeof(fQueue[0]));
++			fDirty = fQueued != 0;          /* the next vsync looks at the rest */
++		} else {
++			memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
++			fDirty = false;
++		}
+ 		IOLockUnlock(fLock);
+ 		uint64_t began = mach_absolute_time();
+ 		/*
+@@ -1075,8 +1124,19 @@
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++	uint32_t fence = sweet_gpu_v2_last();   /* (xnu 0176) CoreAnimation swaps after its drawing is submitted */
++
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	if (fQueued == SWEET_FB_QUEUE) {
++		fQueued--;
++		memmove(&fQueue[0], &fQueue[1], fQueued * sizeof(fQueue[0]));
++	}
++	memcpy(fQueue[fQueued].rec, rec, SWEET_FB_SWAP_REC_SIZE);
++	fQueue[fQueued].fence = fence;
++	fQueue[fQueued].since = mach_absolute_time();
++	fQueue[fQueued].counted = false;
++	fQueued++;
+ 	fDirty = true;
+ 	fStatSwaps++;                   /* (xnu 0148) */
+ 	IOLockUnlock(fLock);
+@@ -1102,6 +1162,10 @@
+ 		s = sweet_surface_copy(id);
+ 		ready = s == NULL || s == fSurface || s->memory == NULL ||
+ 		    sweet_gpu_surface_ready(id, (void *)s->kernelAddress(), s->memory->getLength());
++		if (ready && fPushSurfaces && s != NULL && s != fSurface && s->memory != NULL && s->kernelAddress() != 0) {
++			/* (xnu 0176) the GPU does not see the caches: what they hold of the surface's last picture goes */
++			sweet_gpu_to_memory((void *)s->kernelAddress(), s->memory->getLength());
++		}
+ 		OSSafeReleaseNULL(s);
+ 		if (!ready) {
+ 			return false;
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -281,7 +281,11 @@
+ void sweet_gpu_v2_unmap(uint64_t iova, uint64_t bytes);
+ uint32_t sweet_gpu_v2_submit(const uint64_t *iova, const uint32_t *dwords, uint32_t n, bool *busy);
+ int sweet_gpu_v2_wait(uint32_t fence, uint64_t timeout_ns);
+-}
++uint32_t sweet_gpu_v2_last(void);               /* (0176) */
++bool sweet_gpu_v2_done(uint32_t fence);
++}
++
++static uint32_t gV2Last;                        /* (0176) Turnip's last submission; 0: none yet */
+ 
+ int
+ sweet_gpu_v2_window(uint64_t *base, uint64_t *size)
+@@ -361,8 +365,44 @@
+ 		gGPUStopped = fence == 0;
+ 		*busy = !gGPUStopped;
+ 	}
++	if (fence != 0) {
++		gV2Last = fence;
++	}
+ 	IOLockUnlock(gGPULock);
+ 	return fence;
++}
++
++/*
++ * (xnu 0176) For the display (SweetFramebuffer.cpp). Turnip's submissions do not say which surfaces they draw into, so
++ * a frame counts as drawn once everything submitted before its swap is done: the last submission's fence, 0 if none.
++ */
++uint32_t
++sweet_gpu_v2_last(void)
++{
++	uint32_t fence;
++
++	if (gGPULock == NULL) {
++		return 0;
++	}
++	IOLockLock(gGPULock);
++	fence = gV2Last;
++	IOLockUnlock(gGPULock);
++	return fence;
++}
++
++/* true as well when there is nothing to wait for: no fence, no GPU, or one that has stopped */
++bool
++sweet_gpu_v2_done(uint32_t fence)
++{
++	bool done;
++
++	if (gGPULock == NULL || fence == 0) {
++		return true;
++	}
++	IOLockLock(gGPULock);
++	done = gGPUStopped || sweet_gpu_done(fence);
++	IOLockUnlock(gGPULock);
++	return done;
+ }
+ 
+ /* 0 once the fence has passed; ETIMEDOUT. A timeout of 0 looks once; a long wait that comes to nothing recovers the core. */
